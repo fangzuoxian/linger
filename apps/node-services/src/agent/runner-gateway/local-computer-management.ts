@@ -5,6 +5,9 @@ import {
 import type {
   LocalModelActionAck,
   LocalModelActionCommand,
+  LocalModelCustomDownloadCommand,
+  LocalModelCustomProbeCommand,
+  LocalModelCustomSearchCommand,
 } from "./runner-local-models.js";
 import type {
   LocalAsrTranscribeCommand,
@@ -19,6 +22,8 @@ import type {
   ByokTestResult,
   ComputerPermissionStatus,
   LocalModel,
+  LocalModelCustomProbeResult,
+  LocalModelCustomSearchResult,
   LocalModelsSnapshot,
   ModelSourceStatus,
 } from "@linger/wire-contracts/runner-gateway/types";
@@ -120,6 +125,10 @@ export const FIRST_MODEL_INVOKE_WAKE_LOCAL_MODEL_COMPUTER_VERSION = "0.69.0";
 // load). An older Computer rejects the unknown field and closes the
 // connection, so force-load actions are refused before sending.
 export const FIRST_LOCAL_MODELS_FORCE_LOAD_COMPUTER_VERSION = "0.70.0";
+// The first release that understands the `local_models_custom` welcome feature
+// and handles `execute` kind `local_models_custom` plus `custom_download` and
+// `smoke_test` actions on `local_models`.
+export const FIRST_LOCAL_MODELS_CUSTOM_COMPUTER_VERSION = "0.72.0";
 
 // The first release that accepts start_pairing and cancel_pairing browser
 // connection commands and emits optional pairing fields on status.
@@ -245,6 +254,17 @@ export interface LocalComputerManagement {
   transcribeLocalAsr?(
     command: LocalAsrTranscribeCommand,
   ): Promise<LocalAsrTranscribeResult>;
+  searchCustomLocalModels?(
+    command: LocalModelCustomSearchCommand,
+  ): Promise<LocalModelCustomSearchResult>;
+
+  probeCustomLocalModel?(
+    command: LocalModelCustomProbeCommand,
+  ): Promise<LocalModelCustomProbeResult>;
+
+  downloadCustomLocalModel?(
+    command: LocalModelCustomDownloadCommand,
+  ): Promise<LocalModelActionAck>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
     readonly status?: ModelSourceStatus;
