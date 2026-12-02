@@ -373,14 +373,22 @@ before a Run, the downloaded model that Run's Agent names.
   label, pool, effective context tokens, effective slots and KV-cache
   quantization when loaded, configured concurrency, tool version, and probe
   version; looking up deploy auth bearer tokens and endpoint model names in
-  `<LOCALMODELS_STATE>/library/models/*.json` + `<deploy_dir>/api-key`). While
-  probing runs, the row is overlaid as `state: "loading"` with
-  `concurrency_probing: true` (sent only when `runner.welcome`'s
-  `service_features` names `local_models_concurrency_probe`, Computer 0.64.0
-  or later) and `EnsureLoaded` waits for probing to finish. A measured result
-  sets `concurrency` (`1` or `2`); transient probe errors or timeouts are not
-  cached, omit `concurrency` for that load so scheduling falls back to
-  adaptive limits, and retry on the next load. Models with omitted or `<= 1`
+  `<LOCALMODELS_STATE>/library/models/*.json` + `<deploy_dir>/api-key`). New
+  probes are deferred (leaving `state: "loaded"` with `concurrency` omitted)
+  while startup installer lock settling (`StartSettling`) is still pending or
+  on an untrusted pre-settle snapshot after a busy lock, then reconciled on a
+  post-settle refresh. While probing runs, the row is overlaid as
+  `state: "loading"` with `concurrency_probing: true` (sent only when
+  `runner.welcome`'s `service_features` names `local_models_concurrency_probe`,
+  Computer 0.64.0 or later) and `EnsureLoaded` waits for probing to finish. A
+  measured result sets `concurrency` (`1` or `2`); non-transient slow-hardware
+  unmeasured outcomes (a baseline timeout or a Phase 2 timeout against a capped
+  `attemptDeadline <= threshold` with no HTTP or transport error) are not
+  written to disk, omit `concurrency` so scheduling falls back to adaptive
+  limits, and are memoized in memory per fingerprint across unload/reload for 1
+  hour (cleared on TTL expiry or fingerprint change); transient server,
+  readiness, or transport errors are suppressed only for that load and retry on
+  the next load. Models with omitted or `<= 1`
   configured concurrency skip probing. Models placed on discrete GPUs with total
   VRAM `<= 8 GiB` are capped to `concurrency: 1` in the Daemon snapshot
   (overriding configured or cached values) and skip probing.
