@@ -7,7 +7,12 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
+import {
+  createMemoryRouter,
+  Link,
+  RouterProvider,
+  useLocation,
+} from "react-router";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -20,6 +25,10 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { AccountSettingsPage } from "./account-settings-page";
 import { SettingsLayout } from "./settings-page";
+import {
+  readSettingsReturnState,
+  safeSettingsReturnTo,
+} from "./settings-return-to";
 
 // The dialog imports its sections lazily, so pay that cost before the first
 // assertion instead of racing a dynamic import inside a findBy timeout.
@@ -205,30 +214,122 @@ describe("Settings surfaces", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("wraps mobile Settings section links cleanly so Models and Language are not clipped at 390px width", async () => {
-    const runtime = await testRuntime();
-    renderSettings(runtime);
+  it("uses a single-row horizontally scrollable mobile Settings nav and omits Save diagnostics from the sidebar", async () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      diagnostics: { save: vi.fn(async () => ({ saved: true })) },
+    };
+    try {
+      const runtime = await testRuntime();
+      renderSettings(runtime);
 
-    const nav = await screen.findByRole("navigation", {
-      name: "Settings sections",
-    });
-    expect(nav).toHaveClass("flex-wrap");
-    expect(nav).not.toHaveClass("overflow-x-auto");
+      const nav = await screen.findByRole("navigation", {
+        name: "Settings sections",
+      });
+      expect(nav).toHaveClass("flex-nowrap", "overflow-x-auto");
+      expect(nav).not.toHaveClass("flex-wrap");
 
-    const links = within(nav).getAllByRole("link");
-    expect(
-      links.map((link) => link.textContent?.replace(/\s+/g, " ").trim()),
-    ).toEqual([
-      "Account",
-      "Computers",
-      "Models",
-      "Phones",
-      "Voice",
-      "Language",
-    ]);
-    for (const link of links) {
-      expect(link).toHaveClass("shrink-0");
+      const links = within(nav).getAllByRole("link");
+      expect(
+        links.map((link) => link.textContent?.replace(/\s+/g, " ").trim()),
+      ).toEqual([
+        "Account",
+        "Computers",
+        "Models",
+        "Phones",
+        "Voice",
+        "Language",
+      ]);
+      for (const link of links) {
+        expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
+      }
+      expect(
+        screen.queryByRole("button", { name: "Save diagnostics…" }),
+      ).toBeNull();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
+  });
+
+  it("renders a contextual Back bar from safe returnTo state, preserves it across sections, and rejects unsafe targets", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime, {
+      pathname: "/t/tenant-northstar/settings/account",
+      state: {
+        returnLabel: "Product Review",
+        returnTo: "/t/tenant-northstar/rooms/room-1/chat",
+      },
+    });
+
+    const backLink = await screen.findByRole("link", {
+      name: "Back to Product Review",
+    });
+    expect(backLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/rooms/room-1/chat",
+    );
+
+    // Switching sibling Settings sections keeps the return bar alive.
+    fireEvent.click(screen.getByRole("link", { name: "Language" }));
+    expect(await screen.findByText("Language page")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to Product Review" }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("link", { name: "Back to Product Review" }),
+    );
+    expect(await screen.findByText("Room destination")).toBeVisible();
+
+    // Rejects external, protocol-relative, backslash, and /login variants.
+    expect(safeSettingsReturnTo("https://evil.example/phish")).toBeNull();
+    expect(safeSettingsReturnTo("//evil.example/phish")).toBeNull();
+    expect(safeSettingsReturnTo("/\\evil.example")).toBeNull();
+    expect(safeSettingsReturnTo("javascript:alert(1)")).toBeNull();
+    expect(safeSettingsReturnTo("/login")).toBeNull();
+    expect(safeSettingsReturnTo("/login/")).toBeNull();
+    expect(safeSettingsReturnTo("/LOGIN")).toBeNull();
+    expect(safeSettingsReturnTo("/t/tenant-northstar/rooms/room-1/chat")).toBe(
+      "/t/tenant-northstar/rooms/room-1/chat",
+    );
+    expect(readSettingsReturnState(null)).toBeNull();
+  });
+
+  it("clears retained in-Settings return links after clicking Back and ignores query-string returnTo", async () => {
+    const runtime = await testRuntime();
+    renderSettings(
+      runtime,
+      "/t/tenant-northstar/settings/computers?computer=mac-1&returnTo=%2Ft%2Ftenant-northstar%2Frooms%2Froom-1%2Fchat&returnLabel=Injected",
+    );
+
+    expect(await screen.findByText("Computers page")).toBeVisible();
+    // Query-string returnTo / returnLabel are ignored to prevent URL chrome spoofing.
+    expect(
+      screen.queryByRole("link", { name: /Back to Injected/i }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "Manage local models" }));
+    expect(await screen.findByText("Models page")).toBeVisible();
+    const backToMac = screen.getByRole("link", { name: "Back to Studio Mac" });
+    expect(backToMac).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/computers?computer=mac-1",
+    );
+
+    // Clicking Back returns to Computers inside the same SettingsLayout and clears retainedReturn.
+    fireEvent.click(backToMac);
+    expect(await screen.findByText("Computers page")).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Back to Studio Mac" }),
+    ).toBeNull();
+
+    // Navigating to another Settings section must not resurrect the stale Back link.
+    fireEvent.click(screen.getByRole("link", { name: "Account" }));
+    expect(
+      await screen.findByRole("button", { name: "Change password" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Back to Studio Mac" }),
+    ).toBeNull();
   });
 });
 
@@ -305,7 +406,13 @@ async function testRuntime() {
 
 function renderSettings(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
-  initialEntry = "/t/tenant-northstar/settings/account",
+  initialEntry:
+    | string
+    | {
+        pathname: string;
+        search?: string;
+        state?: unknown;
+      } = "/t/tenant-northstar/settings/account",
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   }),
@@ -318,8 +425,31 @@ function renderSettings(
             [
               { element: <p>Signed out</p>, path: "/login" },
               {
+                element: <p>Room destination</p>,
+                path: "/t/:tenantId/rooms/:roomId/chat",
+              },
+              {
                 children: [
                   { element: <AccountSettingsPage />, path: "account" },
+                  {
+                    element: (
+                      <div>
+                        <p>Computers page</p>
+                        <Link
+                          state={{
+                            returnLabel: "Studio Mac",
+                            returnTo:
+                              "/t/tenant-northstar/settings/computers?computer=mac-1",
+                          }}
+                          to="/t/tenant-northstar/settings/models?computer=mac-1"
+                        >
+                          Manage local models
+                        </Link>
+                      </div>
+                    ),
+                    path: "computers",
+                  },
+                  { element: <p>Models page</p>, path: "models" },
                   { element: <p>Language page</p>, path: "language" },
                 ],
                 element: (
