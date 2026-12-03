@@ -204,6 +204,7 @@ if (args.includes("--check-byok")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   process.stdout.write(JSON.stringify({ ok: true, protocol: "openai-responses", url: "https://byok.example/v1/responses", modelId: "m" }) + "\n");
@@ -259,6 +260,7 @@ if (args.includes("--prefetch-bifrost")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   const hardware = { totalMemoryBytes: 64 * 1024 ** 3, diskFreeBytes: 200 * 1024 ** 3, gpus: [{ name: "RTX 4090" }] };
@@ -354,6 +356,7 @@ if (args.includes("--resume")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   const code = fs.existsSync(path.join(home, "resume-fails")) ? 1 : 0;
@@ -1480,6 +1483,40 @@ describe("LocalServerModule", () => {
     expect(during).toEqual(["running"]);
     expect(readdirSync(sources)).toEqual([current]);
     await f.host.stop("quit");
+  });
+
+  it("keeps edits in a retired source folder until its marker is removed", async () => {
+    const archive = sourceArchive(tempDirectory());
+    const f = fixture({
+      sourceArchive: {
+        url: "https://cdn.example/linger.tar.gz",
+        sha256: archive.sha256,
+      },
+      fetch: async () => new Response(archive.bytes),
+    });
+    const sources = path.join(f.home, "desktop", "source");
+    const marked = path.join(sources, "marked");
+    const unmarked = path.join(sources, "unmarked");
+    mkdirSync(marked, { recursive: true });
+    mkdirSync(unmarked);
+    const marker = path.join(marked, ".linger-keep");
+    const edit = path.join(marked, "local-edit.txt");
+    writeFileSync(marker, "");
+    writeFileSync(edit, "local changes");
+
+    await f.host.start();
+    try {
+      await f.module.begin();
+      expect(f.module.status().phase).toBe("ready");
+      expect(existsSync(unmarked)).toBe(false);
+      expect(readFileSync(edit, "utf8")).toBe("local changes");
+      rmSync(marker);
+      await f.module.begin();
+      expect(f.module.status().phase).toBe("ready");
+      expect(existsSync(marked)).toBe(false);
+    } finally {
+      await f.host.stop("quit");
+    }
   });
 
   it("opens the app once the Another Me and the starter agents are there", async () => {
@@ -2778,6 +2815,69 @@ describe("LocalServerModule", () => {
     expect(seenServer.XAI_API_KEY).not.toBe("shell-xai-secret");
     expect(seenServer.NODE_OPTIONS).not.toBe("--max-old-space-size=9999");
     expect(seenServer.PGHOST).not.toBe("shell-pg.invalid");
+
+    // 2. --check-byok resolves OS system proxy against input.baseUrl.
+    const resolvedProxyUrls: string[] = [];
+    const proxyFixture = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        daemonExecutable: daemonPath,
+        resolveProxy: async (url) => {
+          resolvedProxyUrls.push(url);
+          return url.startsWith("http://127.0.0.1")
+            ? "DIRECT"
+            : "PROXY 127.0.0.1:7890";
+        },
+      }),
+      {},
+      checkout,
+      installerApi(),
+    );
+    await proxyFixture.host.start();
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    try {
+      await proxyFixture.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        apiKey: "test-key",
+        modelId: "m",
+        protocol: "openai-chat",
+      });
+      const remoteByokEnv = JSON.parse(
+        readFileSync(
+          path.join(proxyFixture.home, "installer", "byok-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(remoteByokEnv.LINGER_SYSTEM_HTTPS_PROXY).toBe(
+        "http://127.0.0.1:7890",
+      );
+
+      await proxyFixture.module.checkByok({
+        runtime: "pi",
+        baseUrl: "http://127.0.0.1:11434",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "m",
+        protocol: "openai-chat",
+      });
+      const localByokEnv = JSON.parse(
+        readFileSync(
+          path.join(proxyFixture.home, "installer", "byok-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(localByokEnv.LINGER_SYSTEM_HTTPS_PROXY).toBeUndefined();
+      expect(resolvedProxyUrls).toEqual([
+        "https://byok.example/",
+        "http://127.0.0.1:11434/",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
     expect(seenServer.ANTHROPIC_BASE_URL).not.toBe(
       "https://shell-profile.example",
     );
@@ -3180,6 +3280,106 @@ describe("LocalServerModule", () => {
     );
   });
 
+  it("blames GPU memory for the localmodels STACK_VRAM_INSUFFICIENT cause and never folder permissions", () => {
+    const message =
+      "Local model installation or verification did not finish: The graphics card doesn't have enough free memory to start the local model. Close programs that use the GPU and try again. Existing resources were preserved.";
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+        errorCauseCode: "STACK_VRAM_INSUFFICIENT",
+        message,
+      }),
+    ).toBe(
+      `The local model service didn't start or couldn't be verified. The graphics card doesn't have enough free memory for this local model. Close programs that use the GPU and try again, or choose another AI runtime. Details (STACK_VRAM_INSUFFICIENT): ${message}`,
+    );
+    // An unknown cause keeps the generic advice without guessing a reason.
+    const unknown = formatInstallJobFailure({
+      errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+      errorCauseCode: "STACK_SOMETHING_NEW",
+      message: "Applying the local model plan did not finish.",
+    });
+    expect(unknown).toBe(
+      "The local model service didn't start or couldn't be verified. Try again, or choose another AI runtime. Details (STACK_SOMETHING_NEW): Applying the local model plan did not finish.",
+    );
+    expect(unknown).not.toMatch(/folder permissions|graphics card|GPU/);
+  });
+
+  it("says how much GPU memory was free and needed when the installer gives the counts", () => {
+    const gpuMemory = {
+      freeBytes: 8_268_000_000,
+      requiredBytes: 6_442_450_944,
+    };
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+        errorCauseCode: "STACK_VRAM_INSUFFICIENT",
+        errorGpuMemory: gpuMemory,
+      }),
+    ).toBe(
+      "The local model service didn't start or couldn't be verified. The graphics card doesn't have enough free memory for this local model (7.7 GB free, 6.0 GB needed). Close programs that use the GPU and try again, or choose another AI runtime. Details: STACK_VRAM_INSUFFICIENT",
+    );
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_UNAVAILABLE",
+        errorCauseCode: "STACK_VRAM_INSUFFICIENT",
+        errorGpuMemory: gpuMemory,
+      }),
+    ).toBe(
+      "The graphics card doesn't have enough free memory for this local model (7.7 GB free, 6.0 GB needed). Close programs that use the GPU and try again, or choose another AI runtime.",
+    );
+    // Counts that are not plain non-negative integers are left out.
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_UNAVAILABLE",
+        errorCauseCode: "STACK_VRAM_INSUFFICIENT",
+        errorGpuMemory: { freeBytes: -1, requiredBytes: 6_442_450_944 },
+      }),
+    ).toBe(
+      "The graphics card doesn't have enough free memory for this local model. Close programs that use the GPU and try again, or choose another AI runtime.",
+    );
+  });
+
+  it("blames GPU memory for a library refusal on a GPU pool, and only with its counts", () => {
+    const message =
+      "Could not reload local model qwen:Q4_K_M: not enough free memory to load the model.";
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+        errorCauseCode: "LOAD_NO_ROOM",
+        errorGpuMemory: {
+          freeBytes: 8_268_000_000,
+          requiredBytes: 6_442_450_944,
+        },
+        message,
+      }),
+    ).toBe(
+      `The local model service didn't start or couldn't be verified. The graphics card doesn't have enough free memory for this local model (7.7 GB free, 6.0 GB needed). Close programs that use the GPU and try again, or choose another AI runtime. Details (LOAD_NO_ROOM): ${message}`,
+    );
+    // Without GPU counts (system or unified memory) it keeps the generic advice.
+    const generic = formatInstallJobFailure({
+      errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+      errorCauseCode: "LOAD_NO_ROOM",
+      message,
+    });
+    expect(generic).toBe(
+      `The local model service didn't start or couldn't be verified. Try again, or choose another AI runtime. Details (LOAD_NO_ROOM): ${message}`,
+    );
+    expect(generic).not.toMatch(/graphics card|GPU/);
+    // A download left idle for room carries the counts of the load after it.
+    expect(
+      formatInstallJobFailure({
+        errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+        errorCauseCode: "NO_ROOM_TO_LOAD",
+        errorGpuMemory: {
+          freeBytes: 8_268_000_000,
+          requiredBytes: 6_442_450_944,
+        },
+      }),
+    ).toBe(
+      "The local model service didn't start or couldn't be verified. The graphics card doesn't have enough free memory for this local model (7.7 GB free, 6.0 GB needed). Close programs that use the GPU and try again, or choose another AI runtime. Details: NO_ROOM_TO_LOAD",
+    );
+  });
+
   it("asks to free memory only when no local model fits", async () => {
     const f = fixture(
       withCheckout,
@@ -3390,6 +3590,110 @@ describe("LocalServerModule", () => {
       { localModelsApproval: replannedPlan },
     ]);
     expect(f.module.status().phase).toBe("ready");
+    await f.host.stop("quit");
+  });
+
+  it("replans once when the GPU lacks free memory, then names it for the setup page", async () => {
+    const firstPlan = "a".repeat(64);
+    const secondPlan = "b".repeat(64);
+    const vram = {
+      state: "waiting_user",
+      errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+      errorCauseCode: "STACK_VRAM_INSUFFICIENT",
+      errorGpuMemory: {
+        freeBytes: 8_268_000_000,
+        requiredBytes: 6_442_450_944,
+      },
+      message:
+        "Local model installation or verification did not finish: The graphics card doesn't have enough free memory to start the local model (7.7 GB free, 6.0 GB needed). Close programs that use the GPU and try again. Existing resources were preserved.",
+    } as const;
+    const f = fixture(
+      withCheckout,
+      {},
+      checkout,
+      installerApi(
+        [],
+        [
+          {
+            state: "waiting_user",
+            errorCode: "LOCAL_MODELS_APPROVAL_REQUIRED",
+            localModelsPlan: { planId: firstPlan },
+          },
+          vram,
+          {
+            state: "waiting_user",
+            errorCode: "LOCAL_MODELS_APPROVAL_REQUIRED",
+            localModelsPlan: { planId: secondPlan },
+          },
+          vram,
+        ],
+      ),
+    );
+    await f.host.start();
+    const failure = f.module.begin({ runtime: "local" });
+    await expect(failure).rejects.toMatchObject({
+      code: "local_model_gpu_memory",
+      message: expect.stringContaining(
+        "The graphics card doesn't have enough free memory for this local model (7.7 GB free, 6.0 GB needed).",
+      ),
+    });
+    await expect(failure).rejects.not.toThrow(/folder permissions|interrupted/);
+    // Re-applying the same plan at once finds the GPU just as busy; a new
+    // plan can fit what is free now.
+    expect(f.api.retried).toEqual([
+      { localModelsApproval: firstPlan },
+      { localModelsReplan: true },
+      { localModelsApproval: secondPlan },
+    ]);
+    expect(f.module.status()).toMatchObject({
+      phase: "failed",
+      failure: "local_model_gpu_memory",
+      gpuMemory: { freeBytes: 8_268_000_000, requiredBytes: 6_442_450_944 },
+    });
+    await f.host.stop("quit");
+  });
+
+  it("keeps a library GPU refusal as the failure when the replan offers the plan that just failed", async () => {
+    const planId = "a".repeat(64);
+    const vram = {
+      state: "waiting_user",
+      errorCode: "LOCAL_MODELS_RECOVERY_REQUIRED",
+      errorCauseCode: "LOAD_NO_ROOM",
+      errorGpuMemory: {
+        freeBytes: 8_268_000_000,
+        requiredBytes: 6_442_450_944,
+      },
+      message:
+        "Could not reload local model qwen:Q4_K_M: not enough free memory to load the model.",
+    } as const;
+    const approval = {
+      state: "waiting_user",
+      errorCode: "LOCAL_MODELS_APPROVAL_REQUIRED",
+      localModelsPlan: { planId },
+      message: "Review the upstream local model plan before installing.",
+    } as const;
+    const f = fixture(
+      withCheckout,
+      {},
+      checkout,
+      installerApi([], [approval, vram, approval]),
+    );
+    await f.host.start();
+    const failure = f.module.begin({ runtime: "local" });
+    await expect(failure).rejects.toMatchObject({
+      code: "local_model_gpu_memory",
+      message: expect.stringContaining("(7.7 GB free, 6.0 GB needed)"),
+    });
+    await expect(failure).rejects.not.toThrow(/Review the upstream/);
+    expect(f.api.retried).toEqual([
+      { localModelsApproval: planId },
+      { localModelsReplan: true },
+    ]);
+    expect(f.module.status()).toMatchObject({
+      phase: "failed",
+      failure: "local_model_gpu_memory",
+      gpuMemory: vram.errorGpuMemory,
+    });
     await f.host.stop("quit");
   });
 

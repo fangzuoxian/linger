@@ -21,11 +21,12 @@ import {
   voiceSettingsQueryOptions,
 } from "@/features/voice-settings/voice-settings-queries";
 import type { VoiceTtsPlayer } from "@/features/voice-settings/voice-tts-player";
-import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 
 export interface UseRoomReadAloudOptions {
   readonly messages: readonly TeamHubMessage[];
   readonly roomId: string;
+  readonly skippedAutoReadMessageIds?: ReadonlySet<string>;
+  readonly suppressAutoRead?: boolean;
   readonly tenantId: string;
 }
 
@@ -53,11 +54,12 @@ function maxMessageTimestampMs(messages: readonly TeamHubMessage[]): number {
 export function useRoomReadAloud({
   messages,
   roomId,
+  skippedAutoReadMessageIds,
+  suppressAutoRead = false,
   tenantId,
 }: UseRoomReadAloudOptions): RoomReadAloudState {
   const { client } = useTeamHubRuntime();
   const desktop = useDesktopComputer();
-  const voiceMode = useOptionalVoiceModeSession();
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
 
   const ttsEnabled = useSyncExternalStore(
@@ -69,22 +71,13 @@ export function useRoomReadAloud({
   const settings = settingsQuery.data;
   const engine =
     settings?.tts_engine ?? DEFAULT_VOICE_SETTINGS.tts_engine ?? "local";
-  const handledByVoiceMode = Boolean(
-    voiceMode?.session?.entered &&
-    !voiceMode.session.live &&
-    voiceMode.session.target.roomId === roomId &&
-    engine === "local",
-  );
   const showButton =
     ttsEnabled &&
     settings !== undefined &&
     settings.tts_show_read_button !== false &&
     engine !== "cloud";
   const autoRead =
-    ttsEnabled &&
-    settings?.tts_auto_read_reply === true &&
-    engine !== "cloud" &&
-    !handledByVoiceMode;
+    ttsEnabled && settings?.tts_auto_read_reply === true && engine !== "cloud";
 
   const computersQuery = useQuery({
     ...localComputersQueryOptions(client, tenantId),
@@ -97,6 +90,7 @@ export function useRoomReadAloud({
   const seenRoomIdRef = useRef<string>(roomId);
   const seenMessageIdsRef = useRef<Set<string> | null>(null);
   const tailCreatedAtMsRef = useRef(0);
+  const prevSuppressAutoReadRef = useRef(suppressAutoRead);
 
   useEffect(() => {
     return () => {
@@ -168,17 +162,15 @@ export function useRoomReadAloud({
     void playMessage(message);
   });
 
-  const onRoomChanged = useEffectEvent(() => {
+  const onStopPlayback = useEffectEvent(() => {
     stopPlayback();
   });
 
   useEffect(() => {
-    if (handledByVoiceMode) {
-      onRoomChanged();
-    }
-  }, [handledByVoiceMode]);
+    const enteredSuppress =
+      !prevSuppressAutoReadRef.current && suppressAutoRead;
+    prevSuppressAutoReadRef.current = suppressAutoRead;
 
-  useEffect(() => {
     if (
       seenRoomIdRef.current !== roomId ||
       seenMessageIdsRef.current === null
@@ -187,10 +179,14 @@ export function useRoomReadAloud({
       seenRoomIdRef.current = roomId;
       seenMessageIdsRef.current = new Set(messages.map((item) => item.id));
       tailCreatedAtMsRef.current = maxMessageTimestampMs(messages);
-      if (switchedRoom) {
-        onRoomChanged();
+      if (switchedRoom || enteredSuppress) {
+        onStopPlayback();
       }
       return;
+    }
+
+    if (enteredSuppress) {
+      onStopPlayback();
     }
 
     const seen = seenMessageIdsRef.current;
@@ -221,6 +217,7 @@ export function useRoomReadAloud({
         tailCreatedAtMsRef.current = messageMs;
       }
       if (i <= lastSeenIndex || olderThanWatermark) continue;
+      if (skippedAutoReadMessageIds?.has(message.id)) continue;
       if (
         message.author.kind === "agent" &&
         message.message_kind !== "room_notice" &&
@@ -229,10 +226,10 @@ export function useRoomReadAloud({
         newestAgentReply = message;
       }
     }
-    if (autoRead && newestAgentReply) {
+    if (autoRead && !suppressAutoRead && newestAgentReply) {
       onAutoReadMessage(newestAgentReply);
     }
-  }, [autoRead, messages, roomId]);
+  }, [autoRead, messages, roomId, skippedAutoReadMessageIds, suppressAutoRead]);
 
   return {
     playingMessageId,

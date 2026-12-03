@@ -857,7 +857,7 @@ describe("VoiceSettingsPage", () => {
     ).toBe("comp-offline");
   });
 
-  it("shows Use button for downloaded local models while Soniox Cloud is still active, and clears selection on delete", async () => {
+  it("opens the speech-to-text models with local models first on tab=local", async () => {
     const fixture = setupFixture({
       policy: {
         active_speech_provider: "cloud",
@@ -884,6 +884,46 @@ describe("VoiceSettingsPage", () => {
     renderVoicePage(fixture, {
       initialEntry: `/t/${tenantId}/settings/voice?tab=local`,
     });
+
+    const modal = await screen.findByRole("dialog", {
+      name: "Manage Speech-to-text models",
+    });
+    await within(modal).findByText("SenseVoice Small");
+    const rows = Array.from(modal.querySelectorAll("[data-speech-model]")).map(
+      (el) => el.getAttribute("data-speech-model"),
+    );
+    expect(rows).toEqual([
+      "sensevoice-small",
+      "whisper-large-v3-turbo",
+      "soniox-cloud",
+    ]);
+  });
+
+  it("shows Use button for downloaded local models while Soniox Cloud is still active, and clears selection on delete", async () => {
+    const fixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        local_speech_available: true,
+        local_speech_enabled: true,
+        local_speech_ready: true,
+        soniox_key: { can_save: true, source: "stored" },
+        voice_available: true,
+        voice_media_supported: true,
+      },
+      settings: {
+        local_computer_id: undefined,
+        local_model_id: undefined,
+        speech_provider: "auto",
+      },
+      view: {
+        models: [
+          senseVoiceModel({ active: true, state: "idle" }),
+          whisperModel({ active: false, state: "loaded" }),
+        ],
+      },
+    });
+
+    renderVoicePage(fixture);
 
     const modal = await openManageSttModal();
     const svCard = (await within(modal).findByText("SenseVoice Small")).closest(

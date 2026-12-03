@@ -121,6 +121,7 @@ const api: LingerDesktopApi = {
     },
     setBounds: (frameName, bounds) =>
       ipcRenderer.invoke(IPC.voiceWindowSetBounds, frameName, bounds),
+    showMainWindow: () => ipcRenderer.invoke(IPC.voiceWindowShowMain),
   },
   language: {
     set: (language) => ipcRenderer.invoke(IPC.languageSet, language),
@@ -153,6 +154,9 @@ const api: LingerDesktopApi = {
     openFolder: () => ipcRenderer.invoke(IPC.localModelsStorageOpenFolder),
     revealPath: (targetPath) =>
       ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
+  },
+  piRuntime: {
+    prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },
   ...(process.platform === "darwin"
     ? {

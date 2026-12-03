@@ -126,7 +126,11 @@ import { connectComputer, stopComputer } from "./computer.js";
 import { prepareLocalEnrollment } from "./local-enrollment.js";
 import { excerptLine, lineRedactor, redact } from "./redaction.js";
 import { runProcess } from "./process.js";
-import { DEFAULT_NO_PROXY, systemProxyEnvironment } from "./service-proxy.js";
+import {
+  DEFAULT_NO_PROXY,
+  noProxyValue,
+  systemProxyEnvironment,
+} from "./service-proxy.js";
 import {
   installAppleDeveloperTools,
   needsAppleDeveloperTools,
@@ -1958,10 +1962,18 @@ async function runNativeSource(
         // The desktop puts the TeamHub binaries it ships into the checkout,
         // and unpacks the services it built into the checkout.
         let checked = "";
+        let binariesRejection = "";
+        let runtimeRejection = "";
         const [binaries, bundled] = await Promise.all([
           timed(
             "Checking the bundled TeamHub binaries",
-            () => checkTeamhubBinaries(current.source!.repo),
+            () =>
+              checkTeamhubBinaries(current.source!.repo, {
+                signal,
+                rejected: (reason) => {
+                  binariesRejection = reason;
+                },
+              }),
             { detail: (state) => ` (${state})` },
           ),
           options.externalComputer
@@ -1973,12 +1985,27 @@ async function runNativeSource(
                     checked: (how, files) => {
                       checked = `, ${files} files by ${how === "sizes" ? "size" : "sha256"}`;
                     },
+                    rejected: (reason) => {
+                      runtimeRejection = reason;
+                    },
                   }),
                 { detail: (state) => ` (${state}${checked})` },
               )
             : Promise.resolve(false as const),
         ]);
         signal.throwIfAborted();
+        if (binariesRejection)
+          emit({
+            kind: "log",
+            stage,
+            message: `Could not verify the bundled TeamHub binaries. ${binariesRejection}\n`,
+          });
+        if (runtimeRejection)
+          emit({
+            kind: "log",
+            stage,
+            message: `Could not verify the bundled Native services. ${runtimeRejection}\n`,
+          });
         const offline = bundled === "verified";
         if (
           binaries !== "verified" &&
@@ -1986,7 +2013,7 @@ async function runNativeSource(
         ) {
           throw new Error(
             binaries === "removed"
-              ? "The bundled TeamHub binaries are damaged and could not be verified. Reinstall Linger to restore them."
+              ? `The bundled TeamHub binaries are damaged and could not be verified.${binariesRejection ? ` ${binariesRejection}` : ""} Reinstall Linger to restore them.`
               : "The bundled TeamHub binaries are missing and this release does not include Go source files to compile them. Reinstall Linger to restore them.",
           );
         }
@@ -1997,7 +2024,7 @@ async function runNativeSource(
         ) {
           throw new Error(
             bundled === "removed"
-              ? "The bundled offline Linger services are damaged and could not be verified. Reinstall Linger to restore them."
+              ? `The bundled offline Linger services are damaged and could not be verified.${runtimeRejection ? ` ${runtimeRejection}` : ""} Reinstall Linger to restore them.`
               : "The bundled offline Linger services are unavailable (for example due to an incomplete install or Linux older than glibc 2.35) and this release does not include source files to build them. Reinstall Linger to restore them.",
           );
         }
@@ -2360,7 +2387,7 @@ async function runNativeSource(
         // them. Without one their settings stay as they were, so nothing
         // restarts for it.
         const proxyEnv = systemProxyEnvironment(env);
-        const noProxy = proxyEnv.NO_PROXY ?? proxyEnv.no_proxy;
+        const noProxy = noProxyValue(proxyEnv);
         const proxied = proxyEnv.HTTPS_PROXY
           ? {
               proxy: proxyEnv.HTTPS_PROXY,
@@ -3506,10 +3533,15 @@ async function loadSwitchServiceEnvironment(
     parsedNativeEnv.SIMPLEX_REGION ||
     process.env.SIMPLEX_REGION ||
     (await readCachedRegion(home).catch(() => undefined));
+  const documentPreviewOrigin =
+    parsedNativeEnv.TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN ||
+    parsedNativeEnv.WEB_PUBLIC_ORIGIN ||
+    instance.origin;
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     ...parsedNativeEnv,
     ...userEnv,
+    TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN: documentPreviewOrigin,
     ...(region ? { SIMPLEX_REGION: region } : {}),
     ...(liveKit && voiceBin
       ? {

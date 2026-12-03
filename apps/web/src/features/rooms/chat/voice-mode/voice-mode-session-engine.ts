@@ -544,6 +544,7 @@ export function createVoiceModeSessionEngine({
     entered: true,
     text: next.text,
     error: next.error,
+    errorCode: next.errorCode,
     status: next.status,
     microphoneActive: next.microphoneActive,
     sending: next.sending,

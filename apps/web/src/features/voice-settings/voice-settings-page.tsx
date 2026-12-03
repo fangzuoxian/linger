@@ -162,6 +162,8 @@ export function VoiceSettingsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const requestedCloud = searchParams.get("tab") === "cloud";
+  // Switch to Local Speech Model links here with tab=local.
+  const requestedLocal = searchParams.get("tab") === "local";
   const desktop = useDesktopComputer();
 
   const policy = useVoiceMediaPolicy(tenantId, true);
@@ -326,7 +328,9 @@ export function VoiceSettingsPage() {
     [computers],
   );
 
-  const [manageSttOpen, setManageSttOpen] = useState(requestedCloud);
+  const [manageSttOpen, setManageSttOpen] = useState(
+    requestedCloud || requestedLocal,
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const activateSpeechMutation = useMutation({
@@ -446,6 +450,7 @@ export function VoiceSettingsPage() {
     (requestedCloud ||
       (policy !== undefined && !localSpeech && !sonioxConfigured));
 
+  const cloudFirst = sonioxConfigured && !requestedLocal;
   const cloudRow = (
     <CloudSpeechRow
       cloudActive={cloudActive}
@@ -831,9 +836,9 @@ export function VoiceSettingsPage() {
                 computerName={resolvedComputer?.display_name}
                 computerOffline={resolvedComputer?.status === "offline"}
                 hideRefreshButton
-                leadingRow={sonioxConfigured ? cloudRow : undefined}
+                leadingRow={cloudFirst ? cloudRow : undefined}
                 tenantId={tenantId}
-                trailingRow={sonioxConfigured ? undefined : cloudRow}
+                trailingRow={cloudFirst ? undefined : cloudRow}
               />
             ) : (
               <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">

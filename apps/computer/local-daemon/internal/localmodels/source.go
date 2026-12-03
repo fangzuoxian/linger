@@ -386,7 +386,10 @@ func OverlayRuntimePaths(configured map[string]string, stateDir string) map[stri
 // from harness-managed Pi paths. Harness-managed Pi installs stay in Managed
 // (checked after user PATH and before BundledPaths) and are included only when
 // their version directory is strictly newer than a valid bundledPiVersion.
-func ResolveRuntimePathsWithBundled(configured map[string]string, stateDir, bundledPiVersion string) RuntimePathLayers {
+// Any bundled Pi paths passed via bundledPiPaths (such as the app-bundled
+// computer-tools Pi executable) are also stripped from Configured so they fall
+// through cleanly to BundledPaths.
+func ResolveRuntimePathsWithBundled(configured map[string]string, stateDir, bundledPiVersion string, bundledPiPaths ...string) RuntimePathLayers {
 	configuredOut := maps.Clone(configured)
 	if configuredOut == nil {
 		configuredOut = make(map[string]string)
@@ -398,6 +401,20 @@ func ResolveRuntimePathsWithBundled(configured map[string]string, stateDir, bund
 		bundledPiRoot = filepath.Join(filepath.Dir(filepath.Dir(filepath.Clean(stateDir))), "bundled-pi")
 	}
 	bundledPiValid := bundledPiVersion != "" && parseVersionName(bundledPiVersion).isVersion
+	isBundledPiPath := func(exe string) bool {
+		if !bundledPiValid || exe == "" {
+			return false
+		}
+		if bundledPiRoot != "" && pathWithin(bundledPiRoot, exe) {
+			return true
+		}
+		for _, candidate := range bundledPiPaths {
+			if candidate != "" && pathWithin(candidate, exe) {
+				return true
+			}
+		}
+		return false
+	}
 
 	if exe := configuredOut["pi"]; exe != "" {
 		if harness != "" && pathWithin(harness, exe) {
@@ -405,7 +422,7 @@ func ResolveRuntimePathsWithBundled(configured map[string]string, stateDir, bund
 			if !isSupersededHarnessPiPath(exe, harness, bundledPiVersion) && isExecutableFile(exe) {
 				managedOut["pi"] = exe
 			}
-		} else if bundledPiRoot != "" && bundledPiValid && pathWithin(bundledPiRoot, exe) {
+		} else if isBundledPiPath(exe) {
 			delete(configuredOut, "pi")
 		}
 	}
@@ -419,7 +436,7 @@ func ResolveRuntimePathsWithBundled(configured map[string]string, stateDir, bund
 					}
 					continue
 				}
-				if bundledPiRoot != "" && bundledPiValid && pathWithin(bundledPiRoot, exe) {
+				if isBundledPiPath(exe) {
 					continue
 				}
 				if !isExecutableFile(configuredOut["pi"]) && isExecutableFile(exe) {
@@ -495,10 +512,14 @@ func isExecutableFile(candidate string) bool {
 		return false
 	}
 	info, err := os.Stat(candidate)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
 		return false
 	}
-	return runtime.GOOS == "windows" || info.Mode().Perm()&0o111 != 0
+	if runtime.GOOS == "windows" {
+		// Windows Store / MSIX App Execution Aliases report ModeIrregular.
+		return !info.IsDir() && (info.Mode().IsRegular() || info.Mode()&os.ModeIrregular != 0)
+	}
+	return info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
 func harnessExecutableInDir(dir, rt string) string {
@@ -1595,6 +1616,13 @@ func lastJSONDocument(stdout []byte) []byte {
 	}
 }
 
+const (
+	maxModelSourceMessageRunes = 500
+	// Match TeamHub's safeComputerMessage byte limit so multi-byte upstream
+	// errors are trimmed on a rune boundary instead of discarded wholesale.
+	maxModelSourceMessageBytes = 1024
+)
+
 var modelSourceURLQueryPattern = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'\)\]}]+)\?[^\s"'<>)\]}]*`)
 
 // sanitizeModelSourceMessage removes the submitted BYOK secret, URL query
@@ -1612,7 +1640,25 @@ func sanitizeModelSourceMessage(raw, fallback, secret string) string {
 	if cleaned == "" {
 		return fallback
 	}
-	return clip(cleaned, 500)
+	clipped := strings.TrimSpace(clipUTF8Bytes(clip(cleaned, maxModelSourceMessageRunes), maxModelSourceMessageBytes))
+	if clipped == "" {
+		return fallback
+	}
+	return clipped
+}
+
+func clipUTF8Bytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	cut := 0
+	for i := range text {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return text[:cut]
 }
 
 func redactSecret(text, secret string) string {

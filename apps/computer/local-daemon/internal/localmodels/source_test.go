@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -672,6 +673,18 @@ func TestResolveRuntimePathsWithBundledRespectsBundledPiVersion(t *testing.T) {
 		}
 	}
 
+	appBundledPi := writeTestExecutable(t, filepath.Join(t.TempDir(), "resources", "cli", "computer-tools", "bin", piName))
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "local",
+		"runtime":       "pi",
+		"runtime_paths": map[string]string{"pi": appBundledPi},
+	})
+	got = ResolveRuntimePathsWithBundled(map[string]string{"pi": appBundledPi}, stateDir, "1.5.2", appBundledPi)
+	if got.Configured["pi"] != "" || got.Managed["pi"] != "" {
+		t.Fatalf("app-bundled pi leaked into layers despite bundledPiPaths: %+v", got)
+	}
+
 	userPi := writeTestExecutable(t, filepath.Join(t.TempDir(), piName))
 	writeModelSourceJSON(t, stateDir, map[string]any{
 		"schema":        modelSourceSchema,
@@ -723,6 +736,24 @@ func TestSanitizeModelSourceMessageRedactsSecretsAndURLQueryStrings(t *testing.T
 	}
 	if !strings.Contains(got, "https://api.example.com/v1/chat?[REDACTED]") {
 		t.Fatalf("expected redacted query string in %q", got)
+	}
+}
+
+func TestSanitizeModelSourceMessageBoundsUTF8BytesOnRuneBoundary(t *testing.T) {
+	prefix := "https://api.example.com/v1/chat/completions returned HTTP 429: "
+	raw := prefix + strings.Repeat("\u3042", 400)
+	got := sanitizeModelSourceMessage(raw, "fallback", "")
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("got = %q, want prefix %q", got, prefix)
+	}
+	if len(got) > maxModelSourceMessageBytes {
+		t.Fatalf("len(got) = %d bytes, want <= %d", len(got), maxModelSourceMessageBytes)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("got is not valid UTF-8: %q", got)
+	}
+	if got == prefix {
+		t.Fatalf("expected multi-byte detail after prefix, got %q", got)
 	}
 }
 

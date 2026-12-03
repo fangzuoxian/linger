@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { sleep } from "@linger/service-kit";
 import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
-import { resolveBundledPi } from "./bundled-pi.js";
 import { isLibraryModel } from "./setup-models.js";
 import {
   atomicPrivate,
@@ -39,12 +38,15 @@ import {
 import type { runDaemonModelSource } from "./daemon-model-source.js";
 import {
   formatLocalmodelsFailureMessage,
+  type GpuMemoryShortfall,
+  gpuMemoryShortfall,
   localmodelsFailure,
   redactLocalmodelsOutput,
 } from "./localmodels-failure.js";
 import {
   clearResumeLocalModels,
   isLibraryModelId,
+  isNonRecoverableFailedErrorCode,
   isStoppedDownloadErrorCode,
   localmodelsBaseDirectory,
   localmodelsPlanFile,
@@ -130,11 +132,6 @@ interface RestoreDependencies extends Dependencies {
   withLock?: typeof withLocalModelsLock;
 }
 
-export interface LocalModelsEnvironmentOptions {
-  readonly resolveBundledPi?: typeof resolveBundledPi;
-  readonly platform?: NodeJS.Platform;
-}
-
 interface ObservedLibraryModel {
   id: string;
   piModel: string;
@@ -152,6 +149,7 @@ interface ObservedLibraryModel {
 interface ObservedFailedLibraryModel extends ObservedLibraryModel {
   errorCode?: string;
   errorDetail?: string;
+  errorGpuMemory?: GpuMemoryShortfall;
 }
 
 interface ObservedLibraryHost {
@@ -172,6 +170,24 @@ interface LibraryEventError {
   code?: string;
   detail?: string;
   message?: string;
+  gpuMemory?: GpuMemoryShortfall;
+}
+
+// Library refusals that say a memory pool lacks room; on a `gpu:<index>` pool
+// that memory is the graphics card's.
+const NO_ROOM_CODES = new Set(["LOAD_NO_ROOM", "MEMORY_INSUFFICIENT"]);
+
+// The free and needed GPU memory of a library error object (an error event or
+// a failed status row's `error`), when it refused for room on a GPU pool.
+function libraryGpuShortfall(
+  record: Record<string, unknown>,
+): GpuMemoryShortfall | undefined {
+  return typeof record.code === "string" &&
+    NO_ROOM_CODES.has(record.code.trim()) &&
+    typeof record.pool === "string" &&
+    /^gpu:\d+$/.test(record.pool)
+    ? gpuMemoryShortfall(record.free_bytes, record.need_bytes)
+    : undefined;
 }
 
 export function reasonCodeList(value: unknown): string[] {
@@ -268,30 +284,25 @@ export function stackProgress(value: unknown): InstallerEvent | undefined {
 
 /**
  * Returns the isolated Pi environment for an active local model source,
- * derived from Go Daemon's authoritative `model-source.json` and Linger's
- * bundled Pi executable.
+ * derived from Go Daemon's authoritative `model-source.json`. Bundled Pi
+ * discovery stays with the daemon so volatile app-bundle paths are never pinned.
  */
 export async function localModelsEnvironment(
   instance: Instance,
-  options: LocalModelsEnvironmentOptions = {},
 ): Promise<NodeJS.ProcessEnv> {
   const home = path.resolve(instance.root, "../..");
   const source = await readByokEnvironment(home);
   if (source?.mode !== "local") return {};
-  const piExecutable = (await (options.resolveBundledPi ?? resolveBundledPi)())
-    ?.executable;
   const revision = createHash("sha256")
     .update(
       JSON.stringify({
         runtimeModel: source.runtimeModel,
         environment: source.environment,
-        ...(piExecutable ? { piExecutable } : {}),
       }),
     )
     .digest("hex");
   return {
     ...source.environment,
-    ...(piExecutable ? { LINGER_PI_PATH: piExecutable } : {}),
     LINGER_LOCAL_MODELS_REVISION: revision,
   };
 }
@@ -392,7 +403,7 @@ async function adoptLegacyStackPlan(
     ...library.allModels.filter((m) => library.loadingIds.includes(m.id)),
     ...library.idleModels,
     ...library.failedModels.filter(
-      (m) => !isStoppedDownloadErrorCode(m.errorCode),
+      (m) => !isNonRecoverableFailedErrorCode(m.errorCode),
     ),
   ]) {
     if (!installed.has(model.id)) installed.set(model.id, model);
@@ -499,7 +510,8 @@ function parseLibraryError(value: unknown): LibraryEventError | undefined {
   const message = read("message");
   const detail = read("detail");
   if (!code && !message && !detail) return undefined;
-  return { code, message, detail };
+  const gpuMemory = libraryGpuShortfall(record);
+  return { code, message, detail, ...(gpuMemory ? { gpuMemory } : {}) };
 }
 
 function nonNegativeInt(value: unknown): number {
@@ -592,8 +604,9 @@ async function observeLibraryModels(
         entry.error &&
         typeof entry.error === "object" &&
         !Array.isArray(entry.error)
-          ? (entry.error as { code?: unknown; detail?: unknown })
+          ? (entry.error as Record<string, unknown>)
           : undefined;
+      const errorGpuMemory = err ? libraryGpuShortfall(err) : undefined;
       failedModels.push({
         ...model,
         ...(typeof err?.code === "string" && err.code.trim()
@@ -602,6 +615,7 @@ async function observeLibraryModels(
         ...(typeof err?.detail === "string" && err.detail.trim()
           ? { errorDetail: err.detail.trim() }
           : {}),
+        ...(errorGpuMemory ? { errorGpuMemory } : {}),
       });
     }
   }
@@ -722,7 +736,10 @@ function libraryFailureOutcome(
       code: 1,
       state: "failed",
       message: formatLocalmodelsFailureMessage(actionPrefix, cause),
-      details: { code },
+      details: {
+        code,
+        ...(errEvent.gpuMemory ? { gpuMemory: errEvent.gpuMemory } : {}),
+      },
     };
   }
   const { code, cause, log } = localmodelsFailure(["library", verb], result);
@@ -733,6 +750,21 @@ function libraryFailureOutcome(
     state: "failed",
     message: formatLocalmodelsFailureMessage(actionPrefix, cause),
     details: { code: validErrorCode(code, "LOCAL_MODEL_LOAD_FAILED") },
+  };
+}
+
+// The cause code and any GPU memory shortfall of a failed library action, for
+// the outcome that asks the person to recover.
+function libraryFailureCause(outcome: InstallOutcome): {
+  causeCode?: string;
+  gpuMemory?: GpuMemoryShortfall;
+} {
+  const details = outcome.details as
+    | { code?: string; gpuMemory?: GpuMemoryShortfall }
+    | undefined;
+  return {
+    ...(details?.code ? { causeCode: details.code } : {}),
+    ...(details?.gpuMemory ? { gpuMemory: details.gpuMemory } : {}),
   };
 }
 
@@ -919,6 +951,7 @@ export async function prepareLocalModels(
     extra: {
       summary?: LocalModelsPlanSummary;
       causeCode?: string;
+      gpuMemory?: GpuMemoryShortfall;
       reasons?: string[];
     } = {},
   ): InstallOutcome => ({
@@ -928,6 +961,7 @@ export async function prepareLocalModels(
     details: {
       code,
       ...(extra.causeCode ? { causeCode: extra.causeCode } : {}),
+      ...(extra.gpuMemory ? { gpuMemory: extra.gpuMemory } : {}),
       ...(extra.summary ? { localModelsPlan: extra.summary } : {}),
       ...(extra.reasons?.length ? { reasons: extra.reasons } : {}),
     },
@@ -1142,7 +1176,12 @@ export async function prepareLocalModels(
             "LOCAL_MODELS_RECOVERY_REQUIRED",
             failed?.errorDetail ||
               `Local model ${modelId} did not finish loading.`,
-            { ...(failed?.errorCode ? { causeCode: failed.errorCode } : {}) },
+            {
+              ...(failed?.errorCode ? { causeCode: failed.errorCode } : {}),
+              ...(failed?.errorGpuMemory
+                ? { gpuMemory: failed.errorGpuMemory }
+                : {}),
+            },
           );
         }
       }
@@ -1158,11 +1197,19 @@ export async function prepareLocalModels(
           invoke,
         );
         if (loadFailure) {
-          return action("LOCAL_MODELS_RECOVERY_REQUIRED", loadFailure.message, {
-            causeCode: (loadFailure.details as { code?: string } | undefined)
-              ?.code,
-          });
+          return action(
+            "LOCAL_MODELS_RECOVERY_REQUIRED",
+            loadFailure.message,
+            libraryFailureCause(loadFailure),
+          );
         }
+      } else if (failedModel?.errorCode === "INVALID_STATE") {
+        return action(
+          "LOCAL_MODELS_RECOVERY_REQUIRED",
+          failedModel.errorDetail ||
+            `Local model ${modelId} is no longer available in this runtime and cannot be loaded. Remove it from the Models page.`,
+          { causeCode: "INVALID_STATE" },
+        );
       } else if (
         failedModel &&
         !isStoppedDownloadErrorCode(failedModel.errorCode)
@@ -1177,11 +1224,7 @@ export async function prepareLocalModels(
           return action(
             "LOCAL_MODELS_RECOVERY_REQUIRED",
             unloadFailure.message,
-            {
-              causeCode: (
-                unloadFailure.details as { code?: string } | undefined
-              )?.code,
-            },
+            libraryFailureCause(unloadFailure),
           );
         }
         const loadFailure = await runLoadLibraryModel(
@@ -1191,10 +1234,11 @@ export async function prepareLocalModels(
           invoke,
         );
         if (loadFailure) {
-          return action("LOCAL_MODELS_RECOVERY_REQUIRED", loadFailure.message, {
-            causeCode: (loadFailure.details as { code?: string } | undefined)
-              ?.code,
-          });
+          return action(
+            "LOCAL_MODELS_RECOVERY_REQUIRED",
+            loadFailure.message,
+            libraryFailureCause(loadFailure),
+          );
         }
       } else {
         const { outcome: downloadFailure, resultRow } =
@@ -1203,11 +1247,7 @@ export async function prepareLocalModels(
           return action(
             "LOCAL_MODELS_RECOVERY_REQUIRED",
             downloadFailure.message,
-            {
-              causeCode: (
-                downloadFailure.details as { code?: string } | undefined
-              )?.code,
-            },
+            libraryFailureCause(downloadFailure),
           );
         }
         if (resultRow?.state === "idle") {
@@ -1224,11 +1264,25 @@ export async function prepareLocalModels(
                   typeof (rawNote as { code?: unknown }).code === "string"
                 ? (rawNote as { code: string }).code
                 : undefined;
-          return action(
-            "LOCAL_MODELS_RECOVERY_REQUIRED",
-            "The local model finished downloading, but there was not enough free memory to load it right now. Free memory and retry.",
-            { ...(note ? { causeCode: note } : {}) },
-          );
+          // The download's note names no pool or byte counts; loading once
+          // more either succeeds now or refuses with them.
+          const loadFailure =
+            note === "NO_ROOM_TO_LOAD"
+              ? await runLoadLibraryModel(home, modelId, options, invoke)
+              : undefined;
+          if (note !== "NO_ROOM_TO_LOAD" || loadFailure) {
+            const { gpuMemory } = loadFailure
+              ? libraryFailureCause(loadFailure)
+              : {};
+            return action(
+              "LOCAL_MODELS_RECOVERY_REQUIRED",
+              "The local model finished downloading, but there was not enough free memory to load it right now. Free memory and retry.",
+              {
+                ...(note ? { causeCode: note } : {}),
+                ...(gpuMemory ? { gpuMemory } : {}),
+              },
+            );
+          }
         }
       }
 
@@ -1514,7 +1568,7 @@ async function restoreLibraryModelsUnderLock(
       continue;
     }
     matchedAnyInLibrary = true;
-    if (failed && isStoppedDownloadErrorCode(failed.errorCode)) {
+    if (failed && isNonRecoverableFailedErrorCode(failed.errorCode)) {
       firstFailure ??= stoppedDownloadOutcome(failed);
       await settlePending(modelId);
       continue;

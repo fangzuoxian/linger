@@ -146,8 +146,8 @@ build:assets` to check the initial JS budget.
   controls (silence auto-stop and idle-unload TTL are fixed to defaults of `0`
   and `900s`). Manages local speech models (`local-speech` invalidation hints,
   background `load` prewarm on selection, GPU/CPU badges and fallback notices,
-  and a mandatory pre-download license confirmation dialog for custom-licensed
-  models), Soniox cloud setup, and browser-local microphone selection
+  and the shared `ModelLicenseDialog` pre-download confirmation for
+  custom-licensed models reused by `LocalQuickSetupPanel`), Soniox cloud setup, and browser-local microphone selection
   (`localStorage` only) with clash-safe live level testing
   (`use-microphone-test.ts`). Changing speech config or active speech provider
   retires idle live `VoiceControlProvider` sessions so the next recording picks
@@ -160,12 +160,13 @@ build:assets` to check the initial JS budget.
   use. The microphone test is labelled as an input level check only (not
   transcription). An accepted download stays Downloading until its model leaves
   the state it was requested from (or 60 seconds pass), reads Starting
-  download until the first bytes arrive, and never shows progress running
-  backwards: bytes that restart after Verifying keep showing Verifying. A
+  download until the first bytes arrive, and uses `steadyModelDownload` so
+  progress never runs backwards: bytes that restart after Verifying keep showing Verifying. A
   download or load answered `LOCAL_SPEECH_ACTION_UNCONFIRMED` (the kit
   started after the answer deadline) waits the same way, and says the
   action was not confirmed only if nothing moved. Progress shows sizes and
-  speed in KB below 1 MB, plus the time left. Every local speech
+  speed in KB below 1 MB, plus the time left, with throttled 25%-step
+  `aria-live="polite"` announcements. Every local speech
   entry (the Models `Voice` tab, `Speech-to-text` and `Text-to-speech` under
   `Local model`, the local speech and TTS rows and Use GPU switch in Settings ›
   Voice, and local quick setup in
@@ -187,7 +188,8 @@ build:assets` to check the initial JS budget.
      `linger.voice.asr_enabled.<tenantId>`): a symmetric 3-row card combining a
      compact `Model` selector (installed local models + configured `Soniox Cloud`)
      with a `Manage…` modal (`ModalDialog` hosting `VoiceLocalModelsSection` +
-     `CloudSpeechRow` and opening automatically on `?tab=cloud`), `Language`, and
+     `CloudSpeechRow`, opening automatically on `?tab=cloud`, and on `?tab=local`
+     with local models listed before `Soniox Cloud`), `Language`, and
      browser `Input` microphone testing (which remains undimmed while Live voice is
      active);
   3. `Text-to-speech` (`VoiceTtsSection`, with scope badge and header toggle
@@ -200,13 +202,17 @@ build:assets` to check the initial JS budget.
      GB 45438-2025 notice on cloning voices, and `Speed`;
   4. collapsible `Advanced & hardware` (shown only when `local_speech_enabled`
      is true), holding the `Computer` picker/status and shared `Use GPU` switch
-     (forwarding configure to both local speech and local TTS). Room
-     timelines wire the assistant
-     message read-aloud action button and opt-in auto-read for newly arriving
-     completed Agent replies through `use-room-read-aloud.ts`, lazy-loading
-     `voice-tts-player.ts` on demand; while non-Live Voice Mode (`chat_dictation`)
-     is active in that Room with `tts_engine: "local"`, `useRoomReadAloud`
-     suppresses duplicate auto-read because Voice Mode subscribes to the runtime's
+     (forwarding configure to both local speech and local TTS); local synthesis
+     requests carry `use_gpu`. Room timelines wire the assistant message
+     read-aloud action button and opt-in auto-read for newly arriving completed
+     Agent replies through `use-room-read-aloud.ts`, lazy-loading
+     `voice-tts-player.ts` on demand while suppressing auto-read during active
+     Voice Mode sessions (Live Voice and dictation, including cross-room
+     sessions and closing teardown) and retaining unsettled Live Voice replies
+     for the 60-second post-close persistence window so late
+     `settledLiveReplyMessageIds` are skipped without replaying after call
+     teardown. Non-Live Voice Mode (`chat_dictation`) with `tts_engine: "local"`
+     speaks replies itself: it subscribes to the runtime's
      `linger-dictation-reply` LiveKit audio track (preserving native WebRTC AEC
      for spoken barge-in), streams newly arriving Agent replies via
      `voice-dictation-reply-watcher.ts` and `linger.voice.dictation.tts`, and
@@ -252,7 +258,9 @@ build:assets` to check the initial JS budget.
   stopped, or with unconfirmed follow-ups) plus deleted-Agent and left-Room
   notices render as centered timeline pills, while local Runtime notices above
   the composer use the same `sessionStorage`-backed dismissal store and reappear
-  on a different issue or after a confirmed healthy state.
+  on a different issue or after a confirmed healthy state. A Run with
+  `cleanup_unconfirmed` asks the reader to check what it did and restart Linger
+  on the Computer where it ran before retrying.
 - Switching between Meeting and Voice Mode ends the previous session and
   releases its microphone before the new mode starts. Meeting saving can
   continue in the background. The sidebar Meeting entry spins only while a
@@ -278,6 +286,28 @@ build:assets` to check the initial JS budget.
   `local_asr_model_` family, as an offline Computer for
   `local_asr_local_computer_offline`, and otherwise as local speech
   recognition that is not responding.
+  Meeting startup separates microphone connection (`Connecting the microphone…`)
+  from speech recognition readiness (`Starting speech recognition…`), bounds
+  retryable Capture start errors (`requestVoiceCaptureStart`, max 4 retries /
+  20 s), never re-prompts the microphone on non-microphone readiness or
+  connection timeouts, and fails fast when the LiveKit agent participant or
+  TeamHub's `GET /v0/voice-sessions/{id}` (`runtime_failure_code` /
+  `runtime_failure_terminal`) reports a terminal ASR failure. During an active
+  Meeting capture, `observeVoiceRoom` tracks `linger.voice_asr_failure_*` and
+  `linger.voice_asr_loading` as structured `asrFailure` / `asrLoading` state and
+  `VoiceFocusNotices` surfaces live ASR failures while keeping the microphone
+  published so the separate recorder continues saving meeting audio. When a
+  cloud ASR failure (`isCloudAsrSwitchableFailure`) occurs while
+  `local_speech_enabled` and `local_speech_available` are true and
+  `active_speech_provider !== "local"`, all four voice error surfaces (Meeting
+  `VoiceFocusNotices`, chat `VoiceLiveDraftRow`, floating `VoiceModeMiniWindow`
+  error banner with PiP auto-expand, and `PocketNotePanel`) offer a gated
+  `Switch to Local Speech Model` (`Switch to Local Speech` once ready) CTA:
+  in-page non-recording surfaces open `VoiceKeyDialog` with `preferLocal`, while
+  active Meeting recordings and floating PiP windows navigate the main window to
+  `/t/:tenantId/settings/voice?tab=local` (and restore/focus the main window via
+  `window.lingerDesktop.voiceWindow.showMainWindow` + `window.focus()`) without
+  interrupting active audio capture.
   In the Room the Human's live words fade in phrase by phrase as in the
   window, and leave the moment the turn shows in the outbox. Active microphone
   capture in Voice Mode (Live and dictation) and Meeting recordings monitors
