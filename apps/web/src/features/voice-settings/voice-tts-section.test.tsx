@@ -21,6 +21,7 @@ import type {
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { VoiceSettingsPage } from "./voice-settings-page";
+import { groupSystemVoices } from "./voice-tts-copy";
 
 const tenantId = "tenant-northstar";
 const computerId = "comp-studio";
@@ -310,7 +311,7 @@ afterEach(() => {
 });
 
 describe("VoiceTtsSection inside VoiceSettingsPage", () => {
-  it("renders Read aloud controls, inline metadata pills, toggles, sliders, and local preview", async () => {
+  it("renders streamlined model list + System speech, expandable specs, speed slider, and inline preview", async () => {
     const createObjectURL = vi
       .spyOn(URL, "createObjectURL")
       .mockReturnValue("blob:tts-preview");
@@ -343,39 +344,35 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     const fixture = setupTtsFixture();
     renderPage(fixture);
 
-    const section = await screen.findByRole("region", { name: "Read aloud" });
-    expect(await within(section).findByText("sherpa-onnx")).toBeInTheDocument();
-    expect(within(section).getByText("Sentence")).toBeInTheDocument();
-    expect(within(section).getByText("0 VRAM · CPU")).toBeInTheDocument();
-    expect(within(section).getByText("24 kHz")).toBeInTheDocument();
+    const section = await screen.findByRole("region", {
+      name: "Text-to-speech",
+    });
+
+    // Main card exposes compact Model dropdown + Voice/Preview + Speed without legacy controls
+    await waitFor(() =>
+      expect(
+        within(section).getByRole("combobox", { name: "Model" }),
+      ).toHaveTextContent("Kokoro-82M v1.1-zh (Local)"),
+    );
     expect(
-      within(section).getByText(/runs on CPU using 0 VRAM/u),
-    ).toBeInTheDocument();
-
-    // Toggles persist to voice-settings
-    const readButtonSwitch = within(section).getByRole("switch", {
-      name: "Read-aloud button",
-    });
-    expect(readButtonSwitch).toBeChecked();
-    fireEvent.click(readButtonSwitch);
-    await waitFor(() =>
-      expect(fixture.settingsUpdates).toContainEqual({
-        tts_show_read_button: false,
+      within(section).queryByRole("switch", { name: "Read-aloud button" }),
+    ).toBeNull();
+    expect(
+      within(section).queryByRole("switch", { name: "Auto-read replies" }),
+    ).toBeNull();
+    expect(
+      within(section).queryByRole("combobox", { name: "TTS engine" }),
+    ).toBeNull();
+    expect(
+      within(section).queryByRole("combobox", {
+        name: "Keep chat model loaded",
       }),
-    );
+    ).toBeNull();
+    expect(
+      within(section).queryByRole("slider", { name: "Volume" }),
+    ).toBeNull();
 
-    const autoReadSwitch = within(section).getByRole("switch", {
-      name: "Auto-read replies",
-    });
-    expect(autoReadSwitch).not.toBeChecked();
-    fireEvent.click(autoReadSwitch);
-    await waitFor(() =>
-      expect(fixture.settingsUpdates).toContainEqual({
-        tts_auto_read_reply: true,
-      }),
-    );
-
-    // Speed & Volume sliders update badges and persist
+    // Speed slider updates badge and persists directly on the main card
     const speedSlider = within(section).getByRole("slider", { name: "Speed" });
     fireEvent.change(speedSlider, { target: { value: "1.25" } });
     fireEvent.blur(speedSlider);
@@ -384,17 +381,7 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       expect(fixture.settingsUpdates).toContainEqual({ tts_speed: 1.25 }),
     );
 
-    const volumeSlider = within(section).getByRole("slider", {
-      name: "Volume",
-    });
-    fireEvent.change(volumeSlider, { target: { value: "80" } });
-    fireEvent.blur(volumeSlider);
-    expect(within(section).getByText("80%")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(fixture.settingsUpdates).toContainEqual({ tts_volume: 80 }),
-    );
-
-    // Preview synthesizes via TeamHub local-tts/synthesize and plays WAV
+    // Inline Preview beside Voice synthesizes via TeamHub local-tts/synthesize and plays WAV
     fireEvent.click(within(section).getByRole("button", { name: "Preview" }));
     await waitFor(() =>
       expect(fixture.synthesizeRequests).toContainEqual(
@@ -406,11 +393,38 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     );
     await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledTimes(1));
-    expect(audioInstances[0]?.volume).toBeCloseTo(0.8);
+    expect(audioInstances[0]?.volume).toBeCloseTo(1);
+
+    // Opening Manage… shows all local models plus the trailing System speech row in one card
+    fireEvent.click(within(section).getByRole("button", { name: "Manage…" }));
+    const modal = await screen.findByRole("dialog", {
+      name: "Manage Text-to-speech models",
+    });
+    const kokoroRow = await within(modal).findByText("Kokoro-82M v1.1-zh");
+    expect(kokoroRow).toBeInTheDocument();
+    expect(within(modal).getByText("MOSS-TTS-Nano-100M")).toBeInTheDocument();
+    expect(within(modal).getByText("Qwen3-TTS 0.6B")).toBeInTheDocument();
+    expect(within(modal).getByText("Qwen3-TTS 1.7B")).toBeInTheDocument();
+    expect(within(modal).getByText("System speech")).toBeInTheDocument();
+
+    // Expand Kokoro row to inspect unified SpecTile / MetaItem details
+    const kokoroArticle = kokoroRow.closest("article");
+    expect(kokoroArticle).not.toBeNull();
+    fireEvent.click(
+      within(modal).getByRole("button", { name: "Kokoro-82M v1.1-zh" }),
+    );
+    expect(within(kokoroArticle!).getByText("82M")).toBeInTheDocument();
+    expect(within(kokoroArticle!).getByText("Hexgrad")).toBeInTheDocument();
+    expect(within(kokoroArticle!).getByText("sherpa-onnx")).toBeInTheDocument();
+    expect(within(kokoroArticle!).getByText("CPU only")).toBeInTheDocument();
+    expect(within(kokoroArticle!).getByText("Sentence")).toBeInTheDocument();
+    expect(
+      within(kokoroArticle!).getByText("Text-to-speech"),
+    ).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
 
-  it("handles MOSS opt-in license review, live progress + cancel, remove confirmation, and zero-cloning preset defaults", async () => {
+  it("handles MOSS opt-in license review, live progress + cancel, direct GPU download, remove confirmation, and zero-cloning preset defaults inside Manage…", async () => {
     const fixture = setupTtsFixture({
       settings: {
         tts_model_id: "moss-tts-nano-100m",
@@ -419,19 +433,36 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     });
     renderPage(fixture);
 
-    const section = await screen.findByRole("region", { name: "Read aloud" });
-    expect(await within(section).findByText("onnxruntime")).toBeInTheDocument();
-    expect(within(section).getByText("Streaming")).toBeInTheDocument();
-    expect(within(section).getByText("48 kHz")).toBeInTheDocument();
+    const section = await screen.findByRole("region", {
+      name: "Text-to-speech",
+    });
     expect(within(section).queryByText(/GB 45438-2025/u)).toBeNull();
+
+    fireEvent.click(within(section).getByRole("button", { name: "Manage…" }));
+    const modal = await screen.findByRole("dialog", {
+      name: "Manage Text-to-speech models",
+    });
+    const mossHeading = await within(modal).findByText("MOSS-TTS-Nano-100M");
+    const mossArticle = mossHeading.closest("article");
+    expect(mossArticle).not.toBeNull();
+    expect(within(mossArticle!).getByText("48 kHz")).toBeInTheDocument();
+
+    // Expand MOSS row to verify streaming metadata pills
+    fireEvent.click(
+      within(modal).getByRole("button", { name: "MOSS-TTS-Nano-100M" }),
+    );
+    expect(within(mossArticle!).getByText("onnxruntime")).toBeInTheDocument();
+    expect(within(mossArticle!).getByText("Streaming")).toBeInTheDocument();
 
     // Download MOSS-TTS-Nano-100M (opt_in_only + commercial_notice opens review modal first)
     fireEvent.click(
-      within(section).getByRole("button", {
+      within(modal).getByRole("button", {
         name: "Download MOSS-TTS-Nano-100M",
       }),
     );
-    const licenseDialog = await screen.findByRole("dialog");
+    const licenseDialog = await screen.findByRole("dialog", {
+      name: "Review model license",
+    });
     expect(
       within(licenseDialog).getByText("Review model license"),
     ).toBeInTheDocument();
@@ -450,6 +481,15 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
         model_id: "moss-tts-nano-100m",
       }),
     );
+
+    // After 202 Accepted (before the Computer reports state: "downloading"),
+    // the row must hold its Downloading state without flashing back to Download.
+    expect(within(mossArticle!).getByText("Downloading…")).toBeInTheDocument();
+    expect(
+      within(mossArticle!).queryByRole("button", {
+        name: "Download MOSS-TTS-Nano-100M",
+      }),
+    ).toBeNull();
 
     // Live local-tts SSE invalidation shows progressbar and Cancel
     fixture.view = ttsView({
@@ -480,7 +520,7 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       });
     });
 
-    const progress = await within(section).findByRole("progressbar", {
+    const progress = await within(modal).findByRole("progressbar", {
       name: /MOSS-TTS-Nano-100M download progress/u,
     });
     await waitFor(() =>
@@ -488,7 +528,7 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     );
 
     fireEvent.click(
-      within(section).getByRole("button", {
+      within(modal).getByRole("button", {
         name: "Cancel MOSS-TTS-Nano-100M",
       }),
     );
@@ -499,18 +539,9 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       }),
     );
 
-    // Switch to Qwen3-TTS 0.6B (Apache-2.0, opt_in_only: false -> direct download + RANK=3 GPU hint, no cloning notice)
+    // Direct download for Qwen3-TTS 0.6B (Apache-2.0, opt_in_only: false)
     fireEvent.click(
-      within(section).getByRole("combobox", { name: "TTS model" }),
-    );
-    fireEvent.click(
-      await screen.findByRole("option", { name: "Qwen3-TTS 0.6B" }),
-    );
-    expect(await within(section).findByText("speech.cpp")).toBeInTheDocument();
-    expect(within(section).getByText(/RANK=3/u)).toBeInTheDocument();
-    expect(within(section).queryByText(/GB 45438-2025/u)).toBeNull();
-    fireEvent.click(
-      within(section).getByRole("button", {
+      within(modal).getByRole("button", {
         name: "Download Qwen3-TTS 0.6B",
       }),
     );
@@ -522,22 +553,21 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       }),
     );
 
-    // Switch back to Kokoro (downloaded) and remove with confirmation dialog
+    // Expand Kokoro (downloaded) and remove with confirmation dialog
     fireEvent.click(
-      within(section).getByRole("combobox", { name: "TTS model" }),
+      within(modal).getByRole("button", { name: "Kokoro-82M v1.1-zh" }),
     );
-    fireEvent.click(
-      await screen.findByRole("option", { name: "Kokoro-82M v1.1-zh" }),
-    );
-    const removeButton = await within(section).findByRole("button", {
-      name: "Remove Kokoro-82M v1.1-zh",
+    const removeButton = await within(modal).findByRole("button", {
+      name: "Remove from Computer Kokoro-82M v1.1-zh",
     });
     expect(removeButton).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(removeButton);
 
-    const deleteDialog = await screen.findByRole("dialog");
+    const deleteDialog = await screen.findByRole("dialog", {
+      name: "Delete text-to-speech model?",
+    });
     expect(
-      within(deleteDialog).getByText("Delete TTS model?"),
+      within(deleteDialog).getByText("Delete text-to-speech model?"),
     ).toBeInTheDocument();
     fireEvent.click(
       within(deleteDialog).getByRole("button", { name: "Delete" }),
@@ -581,7 +611,9 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     });
     renderPage(fixture);
 
-    const section = await screen.findByRole("region", { name: "Read aloud" });
+    const section = await screen.findByRole("region", {
+      name: "Text-to-speech",
+    });
     expect(
       await within(section).findByText(/GB 45438-2025/u),
     ).toBeInTheDocument();
@@ -633,13 +665,19 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     });
     renderPage(fixture);
 
-    const section = await screen.findByRole("region", { name: "Read aloud" });
+    const section = await screen.findByRole("region", {
+      name: "Text-to-speech",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Manage…" }));
+    const modal = await screen.findByRole("dialog", {
+      name: "Manage Text-to-speech models",
+    });
     expect(
-      await within(section).findByText("Local TTS requires a newer kit"),
+      await within(modal).findByText("Local TTS requires a newer kit"),
     ).toBeInTheDocument();
 
     fireEvent.click(
-      within(section).getByRole("button", { name: "Use system speech" }),
+      within(modal).getByRole("button", { name: "Use System speech" }),
     );
     await waitFor(() =>
       expect(fixture.settingsUpdates).toContainEqual({
@@ -648,17 +686,16 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       }),
     );
 
+    fireEvent.click(within(modal).getByRole("button", { name: "Done" }));
     fireEvent.click(within(section).getByRole("button", { name: "Preview" }));
     await waitFor(() => expect(speak).toHaveBeenCalledTimes(1));
     vi.unstubAllGlobals();
   });
 
-  it("exposes Refresh when local TTS is unavailable (NOT_REPORTED/TOOL_FAILED), surfaces idle runtime errors, omits unbacked unload_chat, and resets tts_voice on engine/model switch", async () => {
+  it("exposes Refresh when local TTS is unavailable, surfaces idle runtime errors, and switches cleanly between local models and System speech", async () => {
     const refreshCalls: number[] = [];
     const fixture = setupTtsFixture({
       settings: {
-        // Legacy persisted unload_chat value should coerce cleanly to yield_to_llm
-        tts_coexist_policy: "unload_chat",
         tts_model_id: "kokoro-v1.1-zh",
         tts_voice: "zf_001",
       },
@@ -681,36 +718,21 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     });
     renderPage(fixture);
 
-    const section = await screen.findByRole("region", { name: "Read aloud" });
-    // Both header refresh icon button and notice Refresh button must be available
-    // even while view.available === false.
-    const noticeRefreshButton = await within(section).findByRole("button", {
+    const section = await screen.findByRole("region", {
+      name: "Text-to-speech",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Manage…" }));
+    const modal = await screen.findByRole("dialog", {
+      name: "Manage Text-to-speech models",
+    });
+    const noticeRefreshButton = await within(modal).findByRole("button", {
       name: "Refresh",
     });
     fireEvent.click(noticeRefreshButton);
     await waitFor(() => expect(refreshCalls).toHaveLength(1));
 
-    // Coexistence select only exposes backed options (no unload_chat).
-    fireEvent.click(
-      within(section).getByRole("combobox", { name: "Keep chat model loaded" }),
-    );
-    expect(
-      await screen.findByRole("option", {
-        name: "Yield to chat model (Recommended)",
-      }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("option", { name: "Keep loaded longer (15 min idle)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("option", { name: /Unload chat model/u }),
-    ).toBeNull();
-    fireEvent.keyDown(document.activeElement ?? document.body, {
-      key: "Escape",
-    });
-
-    // Now transition to available with an idle model carrying a load/runtime error
-    // plus a second model with no default voice.
+    // Transition to available with an idle model carrying a load/runtime error
+    // plus a second downloaded model with no default voice.
     fixture.view = ttsView({
       models: [
         kokoroModel({
@@ -722,6 +744,7 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
         }),
         mossTtsModel({
           default_voice: undefined,
+          state: "idle",
           voices: [],
         }),
       ],
@@ -747,34 +770,30 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       });
     });
 
-    // Error must surface even though model.state === "idle".
+    // Error must surface both on the main card and inside Manage… even though model.state === "idle".
     expect(
-      await within(section).findByText("Failed to load"),
+      await within(modal).findByText("Failed to load"),
     ).toBeInTheDocument();
-    expect(within(section).getByRole("alert")).toHaveTextContent(
+    expect(within(modal).getByRole("alert")).toHaveTextContent(
       "ONNX runtime DLL failed to initialize",
     );
+    expect(within(section).getAllByRole("alert")).toHaveLength(2);
 
-    // Selecting a model with no default voice must explicitly clear tts_voice: null.
+    // Clicking Use on a downloaded model with no default voice switches to local and clears tts_voice: null.
     fireEvent.click(
-      within(section).getByRole("combobox", { name: "TTS model" }),
-    );
-    fireEvent.click(
-      await screen.findByRole("option", { name: "MOSS-TTS-Nano-100M" }),
+      within(modal).getByRole("button", { name: "Use MOSS-TTS-Nano-100M" }),
     );
     await waitFor(() =>
       expect(fixture.settingsUpdates).toContainEqual({
+        tts_engine: "local",
         tts_model_id: "moss-tts-nano-100m",
         tts_voice: null,
       }),
     );
 
-    // Switching engine from local to system via engine select clears tts_voice: null.
+    // Clicking Use on System speech clears tts_voice: null.
     fireEvent.click(
-      within(section).getByRole("combobox", { name: "TTS engine" }),
-    );
-    fireEvent.click(
-      await screen.findByRole("option", { name: "System speech" }),
+      within(modal).getByRole("button", { name: "Use System speech" }),
     );
     await waitFor(() =>
       expect(fixture.settingsUpdates).toContainEqual({
@@ -782,5 +801,201 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
         tts_voice: null,
       }),
     );
+  });
+
+  it("curates common bilingual macOS voices and strips Chrome/Safari Eloquence, novelty, and single-language clutter", () => {
+    const grouped = groupSystemVoices(
+      [
+        {
+          lang: "en-US",
+          localService: true,
+          name: "Bells",
+          voiceURI: "Bells",
+        },
+        {
+          lang: "en-GB",
+          localService: true,
+          name: "Eddy (\u82f1\u8bed\uff08\u82f1\u56fd\uff09)",
+          voiceURI: "Eddy (\u82f1\u8bed\uff08\u82f1\u56fd\uff09)",
+        },
+        {
+          lang: "zh-CN",
+          localService: true,
+          name: "Eddy (\u4e2d\u6587\uff08\u4e2d\u56fd\u5927\u9646\uff09)",
+          voiceURI: "Eddy (\u4e2d\u6587\uff08\u4e2d\u56fd\u5927\u9646\uff09)",
+        },
+        {
+          lang: "en-US",
+          localService: true,
+          name: "Zarvox",
+          voiceURI: "com.apple.speech.synthesis.voice.Zarvox",
+        },
+        {
+          lang: "fr-FR",
+          localService: true,
+          name: "Thomas",
+          voiceURI: "com.apple.voice.compact.fr-FR.Thomas",
+        },
+        {
+          default: true,
+          lang: "en-US",
+          localService: true,
+          name: "Samantha",
+          voiceURI: "com.apple.voice.compact.en-US.Samantha",
+        },
+        {
+          lang: "zh-CN",
+          localService: false,
+          name: "Google \u666e\u901a\u8bdd",
+          voiceURI: "Google \u666e\u901a\u8bdd",
+        },
+        {
+          lang: "zh-CN",
+          localService: true,
+          name: "Tingting",
+          voiceURI: "com.apple.voice.compact.zh-CN.Tingting",
+        },
+        {
+          lang: "zh-CN",
+          localService: true,
+          name: "Tingting (Enhanced)",
+          voiceURI: "com.apple.voice.enhanced.zh-CN.Tingting",
+        },
+        {
+          lang: "zh-HK",
+          localService: true,
+          name: "Sinji",
+          voiceURI: "Sinji",
+        },
+        {
+          lang: "zh-TW",
+          localService: true,
+          name: "Meijia",
+          voiceURI: "Meijia",
+        },
+      ],
+      {
+        preferredLanguages: ["en-US", "zh-CN"],
+        selectedVoiceId: "Eddy (\u82f1\u8bed\uff08\u82f1\u56fd\uff09)",
+      },
+    );
+
+    expect(grouped.preferred.map((voice) => voice.value)).toEqual([
+      "com.apple.voice.enhanced.zh-CN.Tingting",
+      "Meijia",
+      "Sinji",
+    ]);
+    expect(grouped.preferred.map((voice) => voice.label)).toEqual([
+      "Tingting (Enhanced)",
+      "Meijia",
+      "Sinji",
+    ]);
+    expect(grouped.other).toEqual([]);
+  });
+
+  it("curates common bilingual Windows voices across Edge Natural and built-in SAPI, and falls back cleanly on English-only hosts", () => {
+    const winEdge = groupSystemVoices([
+      {
+        default: true,
+        lang: "en-US",
+        localService: true,
+        name: "Microsoft David - English (United States)",
+        voiceURI: "Microsoft David - English (United States)",
+      },
+      {
+        lang: "zh-CN",
+        localService: true,
+        name: "Microsoft Yaoyao - Chinese (Simplified, PRC)",
+        voiceURI: "Microsoft Yaoyao - Chinese (Simplified, PRC)",
+      },
+      {
+        lang: "zh-CN",
+        localService: true,
+        name: "Microsoft Huihui - Chinese (Simplified, PRC)",
+        voiceURI: "Microsoft Huihui - Chinese (Simplified, PRC)",
+      },
+      {
+        lang: "zh-CN",
+        localService: true,
+        name: "Microsoft Kangkang - Chinese (Simplified, PRC)",
+        voiceURI: "Microsoft Kangkang - Chinese (Simplified, PRC)",
+      },
+      {
+        lang: "zh-CN",
+        localService: false,
+        name: "Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)",
+        voiceURI: "Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)",
+      },
+      {
+        lang: "zh-CN",
+        localService: false,
+        name: "Microsoft Yunxi Online (Natural) - Chinese (Mainland)",
+        voiceURI: "Microsoft Yunxi Online (Natural) - Chinese (Mainland)",
+      },
+      {
+        lang: "zh-CN",
+        localService: false,
+        name: "Microsoft Xiaoyi Online (Natural) - Chinese (Mainland)",
+        voiceURI: "Microsoft Xiaoyi Online (Natural) - Chinese (Mainland)",
+      },
+      {
+        lang: "zh-CN",
+        localService: false,
+        name: "Microsoft Yunjian Online (Natural) - Chinese (Mainland)",
+        voiceURI: "Microsoft Yunjian Online (Natural) - Chinese (Mainland)",
+      },
+      {
+        lang: "zh-TW",
+        localService: true,
+        name: "Microsoft Hanhan - Chinese (Traditional, Taiwan)",
+        voiceURI: "Microsoft Hanhan - Chinese (Traditional, Taiwan)",
+      },
+    ]);
+
+    expect(winEdge.preferred.map((voice) => voice.value)).toEqual([
+      "Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)",
+      "Microsoft Yunxi Online (Natural) - Chinese (Mainland)",
+      "Microsoft Xiaoyi Online (Natural) - Chinese (Mainland)",
+      "Microsoft Yunjian Online (Natural) - Chinese (Mainland)",
+      "Microsoft Huihui - Chinese (Simplified, PRC)",
+      "Microsoft Kangkang - Chinese (Simplified, PRC)",
+    ]);
+    expect(winEdge.preferred.map((voice) => voice.label)).toEqual([
+      "Microsoft Xiaoxiao Online (Natural)",
+      "Microsoft Yunxi Online (Natural)",
+      "Microsoft Xiaoyi Online (Natural)",
+      "Microsoft Yunjian Online (Natural)",
+      "Microsoft Huihui",
+      "Microsoft Kangkang",
+    ]);
+    expect(winEdge.other).toEqual([]);
+
+    const englishOnly = groupSystemVoices(
+      [
+        {
+          lang: "en-US",
+          localService: true,
+          name: "Microsoft David - English (United States)",
+          voiceURI: "Microsoft David - English (United States)",
+        },
+        {
+          lang: "en-US",
+          localService: true,
+          name: "Microsoft Zira - English (United States)",
+          voiceURI: "Microsoft Zira - English (United States)",
+        },
+        {
+          lang: "fr-FR",
+          localService: true,
+          name: "Microsoft Hortense - French (France)",
+          voiceURI: "Microsoft Hortense - French (France)",
+        },
+      ],
+      { preferredLanguages: ["en-US"] },
+    );
+    expect(englishOnly.preferred.map((voice) => voice.value)).toEqual([
+      "Microsoft Zira - English (United States)",
+      "Microsoft David - English (United States)",
+    ]);
   });
 });

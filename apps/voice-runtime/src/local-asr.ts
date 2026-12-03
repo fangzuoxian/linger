@@ -18,6 +18,20 @@ const DEFAULT_PARTIAL_INTERVAL_MS = 700;
 const LONG_SEGMENT_PARTIAL_THRESHOLD_MS = 10_000;
 const LONG_SEGMENT_PARTIAL_INTERVAL_MS = 1_200;
 const DEFAULT_MAX_SEGMENT_MS = 22_000;
+// Dictation keeps segments shorter so incremental partials stay fast on
+// CPU-bound single-worker local ASR models instead of re-decoding 15-22 s of
+// audio from scratch on every tick.
+const DEFAULT_DICTATION_MAX_SEGMENT_MS = 10_000;
+// Once a dictation segment has accumulated enough speech, a brief breath pause
+// closes it early (without ending the turn) so prior words lock in as a final
+// and the next clause starts fresh from 0 s.
+const DICTATION_SOFT_CUT_MIN_MS = 5_500;
+const DICTATION_SOFT_CUT_PAUSE_MS = 180;
+// After a slow partial finishes on a single-worker backend, require a brief
+// speech gap before firing the next partial so the worker lock is not pinned at
+// 100% utilization when a segment closes.
+const MIN_POST_PARTIAL_COOLDOWN_MS = 250;
+const MAX_POST_PARTIAL_COOLDOWN_MS = 500;
 const DEFAULT_PROGRESS_INTERVAL_MS = 500;
 // A short pause closes the segment and decodes it as a final; only a longer
 // one ends a dictation turn. Decoding at every breath keeps segments short and
@@ -307,6 +321,8 @@ class LocalASRStream implements ASRStream {
   private readonly turnEndSamples: number;
   private readonly partialIntervalSamples: number;
   private readonly maxSegmentSamples: number;
+  private readonly softCutMinSamples: number;
+  private readonly softCutPauseSamples: number;
   private readonly preRollSamples: number;
   private readonly progressIntervalMs: number;
 
@@ -377,11 +393,26 @@ class LocalASRStream implements ASRStream {
           SAMPLES_PER_MS,
       ),
     );
+    const defaultMaxSegmentMs =
+      options.mode === "chat_dictation"
+        ? DEFAULT_DICTATION_MAX_SEGMENT_MS
+        : DEFAULT_MAX_SEGMENT_MS;
     this.maxSegmentSamples = Math.max(
       QUIET_FRAME_SAMPLES * 4,
       Math.round(
-        (options.maxSegmentMs ?? DEFAULT_MAX_SEGMENT_MS) * SAMPLES_PER_MS,
+        (options.maxSegmentMs ?? defaultMaxSegmentMs) * SAMPLES_PER_MS,
       ),
+    );
+    this.softCutMinSamples =
+      options.mode === "chat_dictation" && options.maxSegmentMs === undefined
+        ? Math.min(
+            this.maxSegmentSamples,
+            Math.round(DICTATION_SOFT_CUT_MIN_MS * SAMPLES_PER_MS),
+          )
+        : 0;
+    this.softCutPauseSamples = Math.min(
+      this.segmentCloseSamples,
+      Math.round(DICTATION_SOFT_CUT_PAUSE_MS * SAMPLES_PER_MS),
     );
     this.preRollSamples = Math.max(
       0,
@@ -620,6 +651,16 @@ class LocalASRStream implements ASRStream {
       return;
     }
 
+    if (
+      this.softCutMinSamples > 0 &&
+      this.segmentSampleCount >= this.softCutMinSamples &&
+      this.trailingSilenceSamples >= this.softCutPauseSamples &&
+      this.segmentSpeechSamples >= MINIMUM_SPEECH_SAMPLES
+    ) {
+      this.closeActiveSegment(windowEndSample, { emitUtteranceEnd: false });
+      return;
+    }
+
     if (this.segmentSampleCount >= this.maxSegmentSamples) {
       const merged = concatInt16(this.segmentChunks, this.segmentSampleCount);
       const cutOffset = findCutOffset(merged, this.segmentWindows);
@@ -722,6 +763,7 @@ class LocalASRStream implements ASRStream {
     const wav = encodePcm16Wav(pcmSnapshot);
 
     const token = ++this.partialToken;
+    const startedAtMs = Date.now();
     const partialController = new AbortController();
     this.partialController = partialController;
     const partialSignal = AbortSignal.any([
@@ -770,6 +812,32 @@ class LocalASRStream implements ASRStream {
         if (this.partialFailures >= MAXIMUM_CONSECUTIVE_PARTIAL_FAILURES)
           this.failWith(error);
       } finally {
+        const elapsedMs = Date.now() - startedAtMs;
+        if (
+          this.options.partialIntervalMs === undefined &&
+          this.inSpeech &&
+          this.segmentId === activeSegmentId &&
+          this.processedSamples > snapshotEndSample &&
+          elapsedMs >= MIN_POST_PARTIAL_COOLDOWN_MS
+        ) {
+          const cooldownMs = Math.min(
+            MAX_POST_PARTIAL_COOLDOWN_MS,
+            Math.max(
+              MIN_POST_PARTIAL_COOLDOWN_MS,
+              Math.round(elapsedMs * 0.45),
+            ),
+          );
+          const intervalSamples = this.effectivePartialIntervalSamples();
+          const minNextLastPartial =
+            this.processedSamples -
+            Math.max(
+              0,
+              intervalSamples - Math.round(cooldownMs * SAMPLES_PER_MS),
+            );
+          if (minNextLastPartial > this.lastPartialSample) {
+            this.lastPartialSample = minNextLastPartial;
+          }
+        }
         if (this.partialToken === token) {
           this.partialInFlight = undefined;
           if (this.partialController === partialController) {
@@ -842,7 +910,16 @@ class LocalASRStream implements ASRStream {
         0,
       );
       this.trailingSilenceSamples = 0;
-      this.lastPartialSample = options.windowEndSample ?? endSample;
+      const tailEndSample = options.windowEndSample ?? endSample;
+      this.lastPartialSample =
+        this.options.partialIntervalMs === undefined
+          ? tailEndSample -
+            Math.max(
+              0,
+              this.partialIntervalSamples -
+                DEFAULT_FIRST_PARTIAL_MS * SAMPLES_PER_MS,
+            )
+          : tailEndSample;
       this.lastPartialEndMs = carriedPartialEndMs;
     } else {
       this.inSpeech = false;

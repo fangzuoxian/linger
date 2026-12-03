@@ -25,6 +25,15 @@ import {
 import { asError } from "@linger/service-kit";
 import { VoiceFailure } from "./voice-failure.js";
 import { isLocalModelFailure } from "./local-asr.js";
+import {
+  DictationBargeInGate,
+  parseClientDictationTtsPacket,
+  type DictationTtsController,
+} from "./dictation-tts.js";
+import {
+  SileroSpeechActivityDetector,
+  type SpeechActivityDetector,
+} from "./voice-activity.js";
 
 const defaultAsrFlushTimeoutMs = 5_000;
 export const localAsrFlushTimeoutMs = 20_000;
@@ -89,6 +98,10 @@ export class VoiceTrackWorker {
 
   private readonly asrFlushTimeoutMs: number;
   private readonly dictationFlushTimeoutMs?: number;
+  private readonly dictationTts?: DictationTtsController;
+  private readonly createBargeInVad: () => Promise<
+    SpeechActivityDetector | undefined
+  >;
 
   constructor(
     private readonly client: TeamHubVoiceRuntimeClient,
@@ -96,11 +109,22 @@ export class VoiceTrackWorker {
     private readonly onUnconfirmedShutdown: () => never = () => {
       throw new Error("Voice Runtime shutdown has unconfirmed transcript");
     },
-    options?: { readonly asrFlushTimeoutMs?: number },
+    options?: {
+      readonly asrFlushTimeoutMs?: number;
+      readonly dictationTts?: DictationTtsController;
+      readonly createBargeInVad?: () => Promise<
+        SpeechActivityDetector | undefined
+      >;
+    },
   ) {
     this.asrFlushTimeoutMs =
       options?.asrFlushTimeoutMs ?? defaultAsrFlushTimeoutMs;
     this.dictationFlushTimeoutMs = options?.asrFlushTimeoutMs;
+    this.dictationTts = options?.dictationTts;
+    this.createBargeInVad =
+      options?.createBargeInVad ??
+      (() =>
+        SileroSpeechActivityDetector.openPrewarmed().catch(() => undefined));
   }
 
   async run(ctx: JobContext): Promise<void> {
@@ -116,6 +140,25 @@ export class VoiceTrackWorker {
       ctx.room.on(
         RoomEvent.DataReceived,
         (payload, participant, _kind, topic) => {
+          if (this.dictationTts && !this.shutdownController.signal.aborted) {
+            const ttsPacket = parseClientDictationTtsPacket(
+              payload,
+              participant?.identity,
+              `publisher-${voiceSessionId}`,
+              topic,
+            );
+            if (ttsPacket) {
+              if (ttsPacket.type === "tts_speak") {
+                void this.dictationTts.speak(ttsPacket);
+              } else {
+                this.dictationTts.cancel(ttsPacket.reason);
+                // A sent user turn means a reply follows within seconds; reload
+                // an evicted model now instead of after the reply arrives.
+                if (ttsPacket.reason === "user_turn") this.dictationTts.warm();
+              }
+              return;
+            }
+          }
           const requestId = serverDictationCommitRequest(
             payload,
             participant,
@@ -260,6 +303,12 @@ export class VoiceTrackWorker {
       }
     });
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
+    if (this.dictation && this.dictationTts) {
+      // Pre-publish the reply track and load the TTS model on room join so the
+      // first reply plays without waiting for track negotiation or model load.
+      void this.dictationTts.prepublish().catch(() => undefined);
+      this.dictationTts.warm();
+    }
     let lastPublisherAt = Date.now();
     const idleTimer = setInterval(() => {
       if (
@@ -279,6 +328,7 @@ export class VoiceTrackWorker {
       this.shutdownDeadlineMs = Date.now() + shutdownFlushTimeoutMs;
       this.shutdownController.abort();
       this.currentTrack?.controller.abort();
+      await this.dictationTts?.close().catch(() => undefined);
       try {
         await withTimeout(
           Promise.all(this.active),
@@ -322,6 +372,7 @@ export class VoiceTrackWorker {
   ) {
     const controller = new AbortController();
     let asr: ASRStream | undefined;
+    let bargeInGate: DictationBargeInGate | undefined;
     let audioTask: Promise<number> | undefined;
     let eventTask: Promise<void> | undefined;
     let readinessTimer: ReturnType<typeof setInterval> | undefined;
@@ -397,6 +448,17 @@ export class VoiceTrackWorker {
             refreshReadiness();
           });
       }
+      if (this.dictation && this.dictationTts) {
+        const detector = await this.createBargeInVad();
+        const tts = this.dictationTts;
+        bargeInGate = new DictationBargeInGate({
+          detector,
+          isPlaybackActive: () => tts.isAudioActive,
+          onPause: () => tts.pause(),
+          onResume: () => tts.resume(),
+          onBargeIn: () => tts.cancel("barge_in"),
+        });
+      }
       eventTask = this.forwardEvents(
         voiceSessionId,
         epoch,
@@ -411,6 +473,7 @@ export class VoiceTrackWorker {
         inputSignal,
         controller.signal,
         this.dictation ? () => this.drainDictationCommits(current) : undefined,
+        bargeInGate,
       );
       const offsetMs = await waitForAudioCompletionOrEventFailure(
         audioTask,
@@ -457,6 +520,7 @@ export class VoiceTrackWorker {
         audioTask,
         eventTask,
       );
+      bargeInGate?.close();
     }
   }
 
@@ -917,6 +981,7 @@ async function forwardAudioFrames(
   stopSignal: AbortSignal,
   cancelSignal: AbortSignal,
   afterFrame?: () => Promise<void>,
+  bargeInGate?: DictationBargeInGate,
 ) {
   let processedMs = 0;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -942,12 +1007,18 @@ async function forwardAudioFrames(
           "asr_audio_backlog",
           "ASR audio backlog exceeded",
         );
-      await withTimeout(
-        asr.sendPCM(frame.data),
-        20_000,
-        "ASR audio consumer stalled",
-        "asr_send_timeout",
-      );
+      const outboundFrames = bargeInGate
+        ? await bargeInGate.processFrame(frame.data)
+        : [frame.data];
+      for (const pcm of outboundFrames) {
+        if (cancelSignal.aborted) break;
+        await withTimeout(
+          asr.sendPCM(pcm),
+          20_000,
+          "ASR audio consumer stalled",
+          "asr_send_timeout",
+        );
+      }
       processedMs += Math.round(
         (frame.samplesPerChannel / frame.sampleRate) * 1_000,
       );
@@ -958,6 +1029,18 @@ async function forwardAudioFrames(
           "asr_audio_backlog",
           "ASR audio backlog exceeded",
         );
+      await afterFrame?.();
+    }
+    if (!cancelSignal.aborted && bargeInGate) {
+      for (const pcm of bargeInGate.drainTrailing()) {
+        if (cancelSignal.aborted) break;
+        await withTimeout(
+          asr.sendPCM(pcm),
+          20_000,
+          "ASR audio consumer stalled",
+          "asr_send_timeout",
+        );
+      }
       await afterFrame?.();
     }
     cancelSignal.throwIfAborted();
@@ -1259,6 +1342,18 @@ export function voicePurposeFromMetadata(
   throw new Error("Voice Runtime dispatch purpose is invalid");
 }
 
+export interface VoiceTtsDispatchMetadata {
+  readonly engine: "local" | "system" | "cloud";
+  readonly computerId?: string;
+  readonly modelId?: string;
+  readonly voice?: string;
+  readonly speed?: number;
+  readonly useGpu?: boolean;
+  readonly keepLoadedSeconds?: number;
+  readonly tenantId?: string;
+  readonly ownerActorId?: string;
+}
+
 export interface VoiceSpeechDispatchMetadata {
   readonly provider: "local" | "cloud";
   readonly computerId?: string;
@@ -1268,6 +1363,7 @@ export interface VoiceSpeechDispatchMetadata {
   readonly keepLoadedSeconds?: number;
   readonly tenantId?: string;
   readonly ownerActorId?: string;
+  readonly tts?: VoiceTtsDispatchMetadata;
 }
 
 export function voiceSpeechFromMetadata(
@@ -1296,6 +1392,47 @@ export function voiceSpeechFromMetadata(
     Number.isSafeInteger(record.keep_loaded_seconds)
       ? record.keep_loaded_seconds
       : undefined;
+  let tts: VoiceTtsDispatchMetadata | undefined;
+  if (
+    record.tts !== undefined &&
+    record.tts !== null &&
+    typeof record.tts === "object" &&
+    !Array.isArray(record.tts)
+  ) {
+    const ttsRecord = record.tts as Record<string, unknown>;
+    if (
+      ttsRecord.engine === "local" ||
+      ttsRecord.engine === "system" ||
+      ttsRecord.engine === "cloud"
+    ) {
+      const ttsSpeed =
+        typeof ttsRecord.speed === "number" &&
+        Number.isFinite(ttsRecord.speed) &&
+        ttsRecord.speed >= 0.5 &&
+        ttsRecord.speed <= 2.0
+          ? ttsRecord.speed
+          : undefined;
+      const ttsKeepLoaded =
+        typeof ttsRecord.keep_loaded_seconds === "number" &&
+        Number.isSafeInteger(ttsRecord.keep_loaded_seconds)
+          ? ttsRecord.keep_loaded_seconds
+          : undefined;
+      tts = {
+        engine: ttsRecord.engine,
+        computerId: optionalString(ttsRecord.computer_id),
+        modelId: optionalString(ttsRecord.model_id),
+        voice: optionalString(ttsRecord.voice),
+        speed: ttsSpeed,
+        useGpu:
+          typeof ttsRecord.use_gpu === "boolean"
+            ? ttsRecord.use_gpu
+            : undefined,
+        keepLoadedSeconds: ttsKeepLoaded,
+        tenantId: optionalString(ttsRecord.tenant_id),
+        ownerActorId: optionalString(ttsRecord.owner_actor_id),
+      };
+    }
+  }
   return {
     provider: record.provider,
     computerId: optionalString(record.computer_id),
@@ -1305,6 +1442,7 @@ export function voiceSpeechFromMetadata(
     keepLoadedSeconds,
     tenantId: optionalString(record.tenant_id),
     ownerActorId: optionalString(record.owner_actor_id),
+    ...(tts ? { tts } : {}),
   };
 }
 

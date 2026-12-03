@@ -84,6 +84,77 @@ describe("voice-tts-player", () => {
     expect(cancel).toHaveBeenCalled();
   });
 
+  it("picks a curated bilingual voice when system voice is unset or points to a legacy Eloquence voice", async () => {
+    const chosenVoices: Array<{ lang?: string; name?: string } | null> = [];
+    const tingting = {
+      lang: "zh-CN",
+      localService: true,
+      name: "Tingting",
+      voiceURI: "Tingting",
+    };
+    const eddy = {
+      lang: "en-GB",
+      localService: true,
+      name: "Eddy (\u82f1\u8bed\uff08\u82f1\u56fd\uff09)",
+      voiceURI: "Eddy (\u82f1\u8bed\uff08\u82f1\u56fd\uff09)",
+    };
+    const samantha = {
+      default: true,
+      lang: "en-US",
+      localService: true,
+      name: "Samantha",
+      voiceURI: "Samantha",
+    };
+    vi.stubGlobal("speechSynthesis", {
+      cancel: vi.fn(),
+      getVoices: () => [samantha, eddy, tingting],
+      speak: vi.fn(
+        (utterance: {
+          onend?: () => void;
+          voice: { lang?: string; name?: string } | null;
+        }) => {
+          chosenVoices.push(utterance.voice);
+          queueMicrotask(() => utterance.onend?.());
+        },
+      ),
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class FakeUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: { lang?: string; name?: string } | null = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    const player = createVoiceTtsPlayer();
+    await player.play({
+      engine: "system",
+      speed: 1,
+      text: "Hello \u4f60\u597d",
+      volume: 100,
+    });
+    await player.play({
+      engine: "system",
+      speed: 1,
+      text: "Hello \u4f60\u597d",
+      voice: eddy.voiceURI,
+      volume: 100,
+    });
+
+    expect(chosenVoices.map((voice) => voice?.name)).toEqual([
+      "Tingting",
+      "Tingting",
+    ]);
+  });
+
   it("caps non-ASCII chunks under the 2.6 MB WAV ceiling at 48 kHz and 0.5x speed", () => {
     // 12-char sentence in escaped CJK code points repeated 40x = 480 chars.
     const sentence =
@@ -229,5 +300,120 @@ describe("voice-tts-player", () => {
     player.stop();
     await expect(systemPlayPromise).resolves.toBeUndefined();
     expect(cancel).toHaveBeenCalled();
+  });
+
+  it("prefetches the next local TTS chunk while playing the current chunk", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:tts-prefetch");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const audioInstances: Array<{ onended: (() => void) | null }> = [];
+    vi.stubGlobal(
+      "Audio",
+      class ControlledAudio {
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        pause = vi.fn();
+        play = vi.fn(() => Promise.resolve());
+        volume = 1;
+        constructor() {
+          audioInstances.push(this);
+        }
+      },
+    );
+
+    const post = vi.fn().mockResolvedValue({
+      data: {
+        audio_wav_base64: btoa("RIFF\x24\x00\x00\x00WAVEfmt "),
+        content_type: "audio/wav",
+        duration_seconds: 1.5,
+        effective_device: "cpu",
+        model: "moss-tts-nano-100m",
+        requested_device: "cpu",
+        sample_rate: 48_000,
+        voice: "Junhao",
+      },
+      response: new Response(null, { status: 200 }),
+    });
+    const fakeClient = { api: { POST: post } } as unknown as Parameters<
+      ReturnType<typeof createVoiceTtsPlayer>["play"]
+    >[0]["client"];
+
+    const longText =
+      "First sentence starts quickly for immediate playback. ".repeat(6);
+    const player = createVoiceTtsPlayer();
+    const playPromise = player.play({
+      client: fakeClient,
+      computerId: "comp-1",
+      engine: "local",
+      modelId: "moss-tts-nano-100m",
+      sampleRate: 48_000,
+      speed: 1,
+      tenantId: "tenant-1",
+      text: longText,
+      voice: "Junhao",
+      volume: 100,
+    });
+
+    await vi.waitFor(() => expect(audioInstances.length).toBe(1));
+    // Chunk 1 should already be prefetched before chunk 0 finishes playing.
+    expect(post).toHaveBeenCalledTimes(2);
+
+    while (audioInstances.length > 0) {
+      const current = audioInstances.shift()!;
+      current.onended?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await playPromise;
+  });
+
+  it("splits long non-ASCII system speech into Chromium-safe utterance chunks", async () => {
+    const spokenChunks: string[] = [];
+    vi.stubGlobal("speechSynthesis", {
+      cancel: vi.fn(),
+      getVoices: () => [
+        {
+          lang: "zh-CN",
+          localService: true,
+          name: "Tingting",
+          voiceURI: "Tingting",
+        },
+      ],
+      speak: vi.fn((utterance: { onend?: () => void; text: string }) => {
+        spokenChunks.push(utterance.text);
+        queueMicrotask(() => utterance.onend?.());
+      }),
+    });
+    vi.stubGlobal(
+      "SpeechSynthesisUtterance",
+      class FakeUtterance {
+        lang = "";
+        onend: (() => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        rate = 1;
+        text: string;
+        voice: unknown = null;
+        volume = 1;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    );
+
+    // 180 CJK characters across 9 sentences -> must split into >= 3 safe utterances.
+    const sentence =
+      "\u8fd9\u662f\u4e00\u53e5\u7528\u6765\u6d4b\u8bd5\u7cfb\u7edf\u8bed\u97f3\u957f\u6587\u672c\u6717\u8bfb\u7684\u4f8b\u5b50\u3002";
+    const player = createVoiceTtsPlayer();
+    await player.play({
+      engine: "system",
+      speed: 1,
+      text: sentence.repeat(9),
+      volume: 100,
+    });
+
+    expect(spokenChunks.length).toBeGreaterThanOrEqual(3);
+    for (const chunk of spokenChunks) {
+      expect(chunk.length).toBeLessThanOrEqual(60);
+    }
+    expect(spokenChunks.join("")).toBe(sentence.repeat(9));
   });
 });

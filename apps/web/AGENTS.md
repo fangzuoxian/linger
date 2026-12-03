@@ -137,7 +137,7 @@ build:assets` to check the initial JS budget.
   pill, and reads no local model library state itself.
 - `src/features/voice-settings`: Settings › Voice (`settings/voice`) and the
   shared `VoiceLocalModelsSection` mounted in Settings › Voice, the orthogonal
-  `Voice` tab of Settings › Models, and the `Voice model` subsection under
+  `Voice` tab of Settings › Models, and the `Speech-to-text` subsection under
   Settings › Models › Local model. Settings › Voice renders `Soniox Cloud` and
   local speech models in one unified list without provider tabs (configured
   Soniox Cloud first, unconfigured last), sharing the same 3-part expanded spec
@@ -156,7 +156,7 @@ build:assets` to check the initial JS budget.
   Computer's detail folded under Technical details, and Try again (a `load`
   action), Use another downloaded model, Switch to Cloud and Save diagnostics,
   and that model's row reads Failed to load instead of In use; the Models
-  `Voice` tab's dot then turns red (Speech model failed to load) instead of In
+  `Voice` tab's dot then turns red (Speech-to-text model failed to load) instead of In
   use. The microphone test is labelled as an input level check only (not
   transcription). An accepted download stays Downloading until its model leaves
   the state it was requested from (or 60 seconds pass), reads Starting
@@ -166,8 +166,9 @@ build:assets` to check the initial JS budget.
   started after the answer deadline) waits the same way, and says the
   action was not confirmed only if nothing moved. Progress shows sizes and
   speed in KB below 1 MB, plus the time left. Every local speech
-  entry (the Models `Voice` tab, `Voice model` under `Local model`, the local
-  speech rows and Use GPU switch in Settings › Voice, and local quick setup in
+  entry (the Models `Voice` tab, `Speech-to-text` and `Text-to-speech` under
+  `Local model`, the local speech and TTS rows and Use GPU switch in Settings ›
+  Voice, and local quick setup in
   the voice key dialog) shows only when the Voice media policy reports
   `local_speech_enabled: true`; otherwise Settings › Voice is cloud setup,
   language and microphone only. Every `useVoiceMediaPolicy` reader reads the
@@ -177,17 +178,40 @@ build:assets` to check the initial JS budget.
   the Computer to report it (the button's hint says so) before asking for a
   cloud key, so a Room opened before the Computer reconnects after a restart
   still starts local speech.
-  Below the Voice input and Microphone sections, Settings › Voice renders a
-  unified `Read aloud` (`VoiceTtsSection`) section (`tts_show_read_button`,
-  `tts_auto_read_reply`, `tts_engine` for local/system/cloud, inline local TTS
-  model selector + metadata pills + download/cancel/remove subrow driven by
-  `local-tts` invalidations, `tts_coexist_policy` with contextual VRAM
-  admission guidance, `tts_voice` with GB 45438-2025 compliance notice on
-  cloning voices, `tts_speed`, `tts_volume`, and live Preview via local TTS
-  synthesis or `window.speechSynthesis`). Room timelines wire the assistant
-  message read-aloud action button and opt-in auto-read for newly arriving
-  completed Agent replies through `use-room-read-aloud.ts`, lazy-loading
-  `voice-tts-player.ts` on demand.
+  Settings › Voice uses a compact preferences layout with four blocks:
+  1. `Voice Mode engine` (`VoiceModeSection`, a 2-way radio card group between
+     `Live voice`—disabled without an xAI key, with inline key add/replace—
+     and `Standard`, stored per Tenant in
+     `localStorage["linger.voice.live_enabled.<tenantId>"]`);
+  2. `Speech-to-text` (with scope badge and header toggle stored in
+     `linger.voice.asr_enabled.<tenantId>`): a symmetric 3-row card combining a
+     compact `Model` selector (installed local models + configured `Soniox Cloud`)
+     with a `Manage…` modal (`ModalDialog` hosting `VoiceLocalModelsSection` +
+     `CloudSpeechRow` and opening automatically on `?tab=cloud`), `Language`, and
+     browser `Input` microphone testing (which remains undimmed while Live voice is
+     active);
+  3. `Text-to-speech` (`VoiceTtsSection`, with scope badge and header toggle
+     stored in `linger.voice.tts_enabled.<tenantId>`): a matching 3-row card
+     combining a compact `Model` selector (installed local TTS models +
+     `System speech`) with a `Manage…` modal (`ModalDialog` hosting
+     `VoiceTtsModelRow` with inline `Download` / `Cancel` / `Use`, live `local-tts`
+     progress, expandable specs + `Remove`, and `System speech` fallback), `Voice`
+     with inline `Preview` via local TTS synthesis or `window.speechSynthesis` plus
+     GB 45438-2025 notice on cloning voices, and `Speed`;
+  4. collapsible `Advanced & hardware` (shown only when `local_speech_enabled`
+     is true), holding the `Computer` picker/status and shared `Use GPU` switch
+     (forwarding configure to both local speech and local TTS). Room
+     timelines wire the assistant
+     message read-aloud action button and opt-in auto-read for newly arriving
+     completed Agent replies through `use-room-read-aloud.ts`, lazy-loading
+     `voice-tts-player.ts` on demand; while non-Live Voice Mode (`chat_dictation`)
+     is active in that Room with `tts_engine: "local"`, `useRoomReadAloud`
+     suppresses duplicate auto-read because Voice Mode subscribes to the runtime's
+     `linger-dictation-reply` LiveKit audio track (preserving native WebRTC AEC
+     for spoken barge-in), streams newly arriving Agent replies via
+     `voice-dictation-reply-watcher.ts` and `linger.voice.dictation.tts`, and
+     exposes the reply `soundOff` mute toggle in both `VoiceModeControls` and
+     `VoiceModeMiniWindow`.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,

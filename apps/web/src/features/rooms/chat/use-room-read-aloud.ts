@@ -5,10 +5,15 @@ import {
   useEffectEvent,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  readTtsEnabled,
+  subscribeTtsEnabled,
+} from "@/features/rooms/voice-control/voice-control-storage";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import {
@@ -16,6 +21,7 @@ import {
   voiceSettingsQueryOptions,
 } from "@/features/voice-settings/voice-settings-queries";
 import type { VoiceTtsPlayer } from "@/features/voice-settings/voice-tts-player";
+import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 
 export interface UseRoomReadAloudOptions {
   readonly messages: readonly TeamHubMessage[];
@@ -51,17 +57,34 @@ export function useRoomReadAloud({
 }: UseRoomReadAloudOptions): RoomReadAloudState {
   const { client } = useTeamHubRuntime();
   const desktop = useDesktopComputer();
+  const voiceMode = useOptionalVoiceModeSession();
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
 
+  const ttsEnabled = useSyncExternalStore(
+    subscribeTtsEnabled,
+    () => readTtsEnabled(tenantId),
+    () => true,
+  );
   const settingsQuery = useQuery(voiceSettingsQueryOptions(client, tenantId));
   const settings = settingsQuery.data;
   const engine =
     settings?.tts_engine ?? DEFAULT_VOICE_SETTINGS.tts_engine ?? "local";
+  const handledByVoiceMode = Boolean(
+    voiceMode?.session?.entered &&
+    !voiceMode.session.live &&
+    voiceMode.session.target.roomId === roomId &&
+    engine === "local",
+  );
   const showButton =
+    ttsEnabled &&
     settings !== undefined &&
     settings.tts_show_read_button !== false &&
     engine !== "cloud";
-  const autoRead = settings?.tts_auto_read_reply === true && engine !== "cloud";
+  const autoRead =
+    ttsEnabled &&
+    settings?.tts_auto_read_reply === true &&
+    engine !== "cloud" &&
+    !handledByVoiceMode;
 
   const computersQuery = useQuery({
     ...localComputersQueryOptions(client, tenantId),
@@ -148,6 +171,12 @@ export function useRoomReadAloud({
   const onRoomChanged = useEffectEvent(() => {
     stopPlayback();
   });
+
+  useEffect(() => {
+    if (handledByVoiceMode) {
+      onRoomChanged();
+    }
+  }, [handledByVoiceMode]);
 
   useEffect(() => {
     if (

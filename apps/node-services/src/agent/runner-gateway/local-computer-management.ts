@@ -19,6 +19,8 @@ import type {
 import type {
   LocalTtsActionAck,
   LocalTtsActionCommand,
+  LocalTtsStreamCommand,
+  LocalTtsStreamStart,
   LocalTtsSynthesizeCommand,
   LocalTtsSynthesizeResult,
 } from "./runner-local-tts.js";
@@ -273,6 +275,8 @@ export interface LocalComputerManagement {
   synthesizeLocalTts?(
     command: LocalTtsSynthesizeCommand,
   ): Promise<LocalTtsSynthesizeResult>;
+
+  streamLocalTts?(command: LocalTtsStreamCommand): Promise<LocalTtsStreamStart>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
     readonly status?: ModelSourceStatus;

@@ -489,7 +489,7 @@ describe("VoiceLocalModelsSection", () => {
     expect(within(row).getByText("sherpa-onnx")).toBeInTheDocument();
     expect(within(row).getByText("CPU only")).toBeInTheDocument();
     expect(within(row).getByText("INT8")).toBeInTheDocument();
-    expect(within(row).getByText("Speech")).toBeInTheDocument();
+    expect(within(row).getByText("Speech-to-text")).toBeInTheDocument();
     expect(
       within(row).getByRole("link", { name: /Apache-2\.0/u }),
     ).toHaveAttribute(
