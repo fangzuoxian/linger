@@ -368,7 +368,7 @@ describe("VoiceSettingsPage", () => {
     expect(within(senseRow).getByText("600 MB")).toBeInTheDocument();
     expect(within(senseRow).getByText("5 languages")).toBeInTheDocument();
     expect(within(senseRow).getByText("FunAudioLLM")).toBeInTheDocument();
-    expect(within(senseRow).getByText("sherpa-onnx")).toBeInTheDocument();
+    expect(within(senseRow).queryByText("sherpa-onnx")).toBeNull();
     expect(within(senseRow).getByText("CPU only")).toBeInTheDocument();
     expect(within(senseRow).getByText("INT8")).toBeInTheDocument();
     expect(within(senseRow).getByText("Speech-to-text")).toBeInTheDocument();
@@ -391,14 +391,14 @@ describe("VoiceSettingsPage", () => {
       within(senseRow).getByText(/Custom license — opt-in download/u),
     ).toBeInTheDocument();
 
-    // Expanding Whisper reveals its publisher, engine, GPU/CPU support, MIT license, and Q5_0 tag.
+    // Expanding Whisper reveals its publisher, GPU/CPU support, MIT license, and Q5_0 tag.
     fireEvent.click(
       within(modal).getByRole("button", { name: "Whisper Large v3 Turbo" }),
     );
     expect(within(whisperRow).getByText("809M")).toBeInTheDocument();
     expect(within(whisperRow).getByText("~99 languages")).toBeInTheDocument();
     expect(within(whisperRow).getByText("OpenAI")).toBeInTheDocument();
-    expect(within(whisperRow).getByText("whisper.cpp")).toBeInTheDocument();
+    expect(within(whisperRow).queryByText("whisper.cpp")).toBeNull();
     expect(within(whisperRow).getByText("GPU / CPU")).toBeInTheDocument();
     expect(within(whisperRow).getByText("Q5_0")).toBeInTheDocument();
     expect(
