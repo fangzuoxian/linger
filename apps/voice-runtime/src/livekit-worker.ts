@@ -304,10 +304,9 @@ export class VoiceTrackWorker {
     });
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
     if (this.dictation && this.dictationTts) {
-      // Pre-publish the reply track and load the TTS model on room join so the
-      // first reply plays without waiting for track negotiation or model load.
+      // Pre-publish the reply track on room join so the first reply plays
+      // without waiting for track negotiation.
       void this.dictationTts.prepublish().catch(() => undefined);
-      this.dictationTts.warm();
     }
     let lastPublisherAt = Date.now();
     const idleTimer = setInterval(() => {
@@ -449,8 +448,14 @@ export class VoiceTrackWorker {
           });
       }
       if (this.dictation && this.dictationTts) {
-        const detector = await this.createBargeInVad();
         const tts = this.dictationTts;
+        // Load the reply voice once the speech model has settled: both loads
+        // compete for the same CPU, and the first words are needed before the
+        // first reply.
+        void (this.asr.engineSettled?.() ?? Promise.resolve()).then(() =>
+          tts.warm(),
+        );
+        const detector = await this.createBargeInVad();
         bargeInGate = new DictationBargeInGate({
           detector,
           isPlaybackActive: () => tts.isAudioActive,

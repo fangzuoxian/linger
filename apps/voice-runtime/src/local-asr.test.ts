@@ -714,6 +714,13 @@ describe("LocalASRProvider", () => {
     expect(provider.engineLoading()).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.modelId).toBe("sensevoice-small");
+    // The speech sidecar skips loading for audio under int16 RMS 150.
+    const warmUpWav = calls[0]!.wav;
+    let energy = 0;
+    const warmUpSamples = (warmUpWav.length - 44) / 2;
+    for (let offset = 44; offset < warmUpWav.length; offset += 2)
+      energy += warmUpWav.readInt16LE(offset) ** 2;
+    expect(Math.sqrt(energy / warmUpSamples)).toBeGreaterThan(450);
     await provider.open(new AbortController().signal).then((s) => s.close());
     expect(calls).toHaveLength(1);
 

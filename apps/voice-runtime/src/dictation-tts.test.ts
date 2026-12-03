@@ -805,6 +805,50 @@ describe("dictation-tts packet parser and playback controller", () => {
     expect(capturedFrames[19]!.samplesPerChannel).toBe(300);
     expect(capturedFrames[19]!.data[0]).toBe(2222);
   });
+
+  it("plays at most 400 ms of a long silence the model generated mid-segment", async () => {
+    const capturedFrames: AudioFrame[] = [];
+    const sink: DictationTtsAudioSink = {
+      queuedDuration: 0,
+      captureFrame: vi.fn(async (frame: AudioFrame) => {
+        capturedFrames.push(frame);
+      }),
+      waitForPlayout: vi.fn(async () => undefined),
+      clearQueue: vi.fn(),
+      close: vi.fn(async () => undefined),
+    };
+    // 100 ms speech, 2 s silence, 100 ms speech, delivered in odd-sized pieces.
+    const pcm = new Int16Array(2_400 + 48_000 + 2_400);
+    pcm.fill(3_000, 0, 2_400);
+    pcm.fill(3_000, 50_400);
+    const synthesizeStream = vi.fn(async function* () {
+      for (let offset = 0; offset < pcm.length; offset += 1_234)
+        yield {
+          pcm: pcm.slice(offset, offset + 1_234),
+          sampleRate: 24_000,
+        };
+    });
+    const controller = new DictationTtsController({
+      synthesize: vi.fn(async () => ({
+        pcm: new Int16Array(480),
+        sampleRate: 24_000,
+      })),
+      synthesizeStream,
+      publishTrack: async () => sink,
+    });
+
+    await controller.speak({ messageId: "msg_long_gap", text: "Short reply." });
+
+    const played = capturedFrames.flatMap((frame) => [...frame.data]);
+    expect(played).toHaveLength(2_400 + 9_600 + 2_400);
+    expect(played.slice(0, 2_400).every((sample) => sample === 3_000)).toBe(
+      true,
+    );
+    expect(played.slice(2_400, 12_000).every((sample) => sample === 0)).toBe(
+      true,
+    );
+    expect(played.slice(12_000).every((sample) => sample === 3_000)).toBe(true);
+  });
 });
 
 describe("DictationBargeInGate", () => {

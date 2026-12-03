@@ -15,6 +15,7 @@ import {
   type LocalTTSSynthesizeOutput,
   type LocalTTSSynthesizeStreamFn,
 } from "./local-tts.js";
+import { capLongSilences, LongSilenceCapper } from "./tts-silence.js";
 import {
   chunkSpeechText,
   interSegmentPauseMs,
@@ -710,6 +711,7 @@ export class DictationTtsController {
     let chunkCount = 0;
     let firstChunkWeight = 0;
     let firstPcmAt: number | undefined;
+    let silenceTrimmedSamples = 0;
     const noteChunks = (chunks: readonly string[]): void => {
       chunkCount = chunks.length;
       firstChunkWeight = chunks[0] ? weightedSpeechLength(chunks[0]) : 0;
@@ -764,6 +766,28 @@ export class DictationTtsController {
         const producer = (async () => {
           const stage = new Int16Array(replyFrameSamples);
           let staged = 0;
+          // Packs samples into 20 ms frames; false once the reply is stale.
+          const stagePcm = async (pcm: Int16Array): Promise<boolean> => {
+            let offset = 0;
+            while (offset < pcm.length) {
+              const take = Math.min(
+                replyFrameSamples - staged,
+                pcm.length - offset,
+              );
+              stage.set(pcm.subarray(offset, offset + take), staged);
+              staged += take;
+              offset += take;
+              if (staged === replyFrameSamples) {
+                // AudioFrame hands rtc-node its whole backing buffer and
+                // ignores the view offset, so each frame gets its own copy.
+                const frameData = stage.slice();
+                staged = 0;
+                await frameQueue.push(frameData);
+                if (!isCurrent()) return false;
+              }
+            }
+            return true;
+          };
           try {
             for (
               let segmentIndex = 0;
@@ -773,6 +797,7 @@ export class DictationTtsController {
               if (!isCurrent()) return;
               const segment = streamChunks[segmentIndex]!;
               let segmentEmittedSamples = false;
+              const silenceCapper = new LongSilenceCapper(replySampleRate);
               const pcmStream = streamFn({
                 text: segment,
                 modelId: input.modelId,
@@ -787,25 +812,10 @@ export class DictationTtsController {
                 if (chunk.pcm.length === 0) continue;
                 firstPcmAt ??= Date.now();
                 segmentEmittedSamples = true;
-                let offset = 0;
-                while (offset < chunk.pcm.length) {
-                  const take = Math.min(
-                    replyFrameSamples - staged,
-                    chunk.pcm.length - offset,
-                  );
-                  stage.set(chunk.pcm.subarray(offset, offset + take), staged);
-                  staged += take;
-                  offset += take;
-                  if (staged === replyFrameSamples) {
-                    // AudioFrame hands rtc-node its whole backing buffer and
-                    // ignores the view offset, so each frame gets its own copy.
-                    const frameData = stage.slice();
-                    staged = 0;
-                    await frameQueue.push(frameData);
-                    if (!isCurrent()) return;
-                  }
-                }
+                if (!(await stagePcm(silenceCapper.push(chunk.pcm)))) return;
               }
+              if (!(await stagePcm(silenceCapper.flush()))) return;
+              silenceTrimmedSamples += silenceCapper.trimmedSamples;
               const hasNextSegment = segmentIndex + 1 < streamChunks.length;
               if (staged > 0 && isCurrent()) {
                 if (hasNextSegment) {
@@ -920,7 +930,9 @@ export class DictationTtsController {
 
           markSpeaking();
 
-          const pcm = synthesized.pcm;
+          const capped = capLongSilences(synthesized.pcm, replySampleRate);
+          silenceTrimmedSamples += capped.trimmedSamples;
+          const pcm = capped.pcm;
           for (
             let offset = 0;
             offset < pcm.length;
@@ -993,6 +1005,20 @@ export class DictationTtsController {
         );
       }
     } finally {
+      if (silenceTrimmedSamples > 0) {
+        logDictationTts(
+          "info",
+          {
+            voiceSessionId: this.#voiceSessionId,
+            messageId: input.messageId,
+            modelId: input.modelId,
+            silenceTrimmedMs: Math.round(
+              (silenceTrimmedSamples / replySampleRate) * 1_000,
+            ),
+          },
+          "Dictation TTS long silences trimmed",
+        );
+      }
       if (notifiedSpeaking) this.#lastSynthesisAt = Date.now();
       if (this.#generation === input.generation) {
         this.#playing = false;

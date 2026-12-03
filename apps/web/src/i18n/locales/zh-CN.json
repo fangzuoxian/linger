@@ -3747,7 +3747,6 @@
     "statusWakingUp": "正在唤醒",
     "statusListening": "正在听",
     "statusNoMicAudio": "无麦克风输入",
-    "statusLoadingSpeech": "正在加载语音模型",
     "statusMicOff": "麦克风已关",
     "statusSending": "正在发送…",
     "statusPaused": "已暂停",

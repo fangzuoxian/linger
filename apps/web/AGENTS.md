@@ -271,9 +271,9 @@ build:assets` to check the initial JS budget.
   `linger.voice_provider_ready` attribute says the live model is connected
   (a runtime without it counts as connected), and in dictation while the
   runtime's `linger.voice_asr_loading` attribute says a local speech model is
-  still loading (the bar then says Loading speech model); meanwhile Another
-  Me rests grey and breathes, with every control already in place, then it
-  leans in once. A Runtime failure code starting `local_asr_` reads, with the
+  still loading; meanwhile Another Me rests grey and breathes, with every
+  control already in place, then it leans in once. A Runtime failure code
+  starting `local_asr_` reads, with the
   next steps, as a local speech model that failed to load for the Runtime's
   `local_asr_model_` family, as an offline Computer for
   `local_asr_local_computer_offline`, and otherwise as local speech

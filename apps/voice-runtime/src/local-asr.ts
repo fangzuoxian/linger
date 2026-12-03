@@ -51,6 +51,11 @@ const RMS_WINDOW_SAMPLES = 512;
 const RMS_SPEECH_ONSET_DB = -40;
 const RMS_SPEECH_HOLD_DB = -46;
 const WARM_UP_SAMPLES = SAMPLE_RATE / 2;
+// The speech sidecar answers audio under its noise floor (int16 RMS 150) as
+// silence without loading a model, so the warm-up clip is a quiet 440 Hz tone
+// at int16 RMS ~700 (-33 dBFS) instead of digital silence.
+const WARM_UP_TONE_HZ = 440;
+const WARM_UP_TONE_AMPLITUDE = 1_000;
 // A partial that fails this many times in a row means the engine is broken,
 // not busy; the stream fails instead of waiting for the segment's final.
 const MAXIMUM_CONSECUTIVE_PARTIAL_FAILURES = 2;
@@ -130,11 +135,22 @@ export interface LocalASRProviderOptions {
   readonly preRollMs?: number;
   readonly progressIntervalMs?: number;
   /**
-   * Transcribe half a second of silence when the first stream opens, so the
-   * model loads before the first words arrive, engineLoading() reports the
+   * Transcribe half a second of a quiet tone when the first stream opens, so
+   * the model loads before the first words arrive, engineLoading() reports the
    * load, and a model that cannot load fails every stream at once.
    */
   readonly warmUp?: boolean;
+}
+
+function warmUpClip(): Int16Array {
+  const clip = new Int16Array(WARM_UP_SAMPLES);
+  for (let i = 0; i < clip.length; i += 1) {
+    clip[i] = Math.round(
+      WARM_UP_TONE_AMPLITUDE *
+        Math.sin((2 * Math.PI * WARM_UP_TONE_HZ * i) / SAMPLE_RATE),
+    );
+  }
+  return clip;
 }
 
 /** Encodes mono 16-bit signed little-endian PCM into a standard RIFF/WAVE buffer. */
@@ -279,7 +295,7 @@ export class LocalASRProvider implements ASRProvider {
   private async loadModel(signal: AbortSignal): Promise<void> {
     try {
       await this.transcribeFn({
-        wav: encodePcm16Wav(new Int16Array(WARM_UP_SAMPLES)),
+        wav: encodePcm16Wav(warmUpClip()),
         modelId: this.options.modelId,
         language: this.options.language,
         useGpu: this.options.useGpu,
