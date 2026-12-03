@@ -292,7 +292,14 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   `github.com/simplexai-labs/linger/contracts-go`; it resolves only
   through that `replace`.
 - Commit a persisted collaboration fact and its Room Event in the same transaction.
+- Artifact uploads check cancellation after reading the source and before
+  publishing the flushed object. A cancelled upload removes its staging file
+  instead of returning an object; an already-blocked source read still has to
+  return before cancellation can be observed.
 - PostgreSQL is recovery authority; SSE is a low-latency wake signal.
+- Realtime subscribers may close while a full queue disconnects them;
+  concurrent shutdown must not block delivery to other Topics. The Done
+  signal marks closure, while the Events channel stays open.
 - PostgreSQL is also the recovery authority for Agent Runtime configuration,
   Execution Context, accepted input, Inbox cursor, Local Run, RuntimeSession,
   Runtime status coordination, and Local Computer state. Expose
@@ -481,7 +488,10 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   without a backend runs the chosen default as if it were named, even when its
   key stopped working; without one it uses the first backend with a usable key,
   else You.com's keyless MCP trial, which TeamHub does not count. A failed call
-  never falls back to another backend. `include_quota=false` lists the
+  never falls back to another backend. MCP calls send the protocol version
+  even when the server creates no session, and complete when their matching
+  response arrives instead of waiting for the event stream to close.
+  `include_quota=false` lists the
   backends without calling any provider. A missing or refused key,
   or the end of the trial, posts a `search_key` card that stores the request.
   A key added from that card replays the request first: a provider 401/403
